@@ -388,11 +388,6 @@ def _display_toolset_name(toolset_name: str) -> str:
     return toolset_name.removesuffix("_tools") if toolset_name else "unknown"
 
 
-def _short_label(name: str) -> str:
-    """Truncate a model/preset slug to fit the banner's left column."""
-    return name[:25] + "..." if len(name) > 28 else name
-
-
 # === Banner snapshot — warm-launch fast path ===
 # The tool panel needs the full tool registry (~0.5-0.9s cold, the largest chunk of time-to-
 # banner). The list is a pure function of (config.yaml, .env, code checkout, enabled toolsets),
@@ -598,31 +593,27 @@ def _active_profile_name() -> Optional[str]:
 
 
 def _banner_left_lines(model: str, cwd: str, session_id, context_length, provider, *, accent: str, dim: str,
-                       context_pinned: bool = False, context_marker: str = "") -> list:
+                       context_pinned: bool = False, context_marker: str = "",
+                       reasoning_config: dict | None = None) -> list:
     """Model / cwd / session lines under the hero art. ``context_pinned`` marks a
     ``model.context_length`` pin so the user can tell it apart from provider metadata (#66168);
     ``context_marker`` (``"pinned"`` / ``"fallback"``, agent.context_pin) also marks a defaulted window."""
-    def _dim_sep(label: str) -> str:
-        return f" [dim {dim}]·[/] [dim {dim}]{label}[/]"
-    lines = []
+    lines = _banner_model_stack_lines(model, provider, reasoning_config, accent=accent, dim=dim)
     marker = context_marker or ("pinned" if context_pinned else "")
     pin = f" ({marker})" if marker else ""
-    ctx_str = _dim_sep(f"{_format_context_length(context_length)} context{pin}") if context_length else ""
-    nous_str = _dim_sep("Nous Research")
     if (provider or "").strip().lower() == "moa":
         # MoA virtual provider: ``model`` is a preset name; show it with its aggregator.
         agg_label = _quiet(lambda: _moa_aggregator_label(model), "")
-        agg_str = _dim_sep(f"agg {agg_label}") if agg_label else ""
-        lines.append(f"[{accent}]MoA: {_short_label(model)}[/]{agg_str}{ctx_str}{nous_str}")
+        if agg_label:
+            lines.append(f"[dim {dim}]MoA aggregator: {agg_label}[/]")
     elif not (model or "").strip() or (model or "").strip().lower() == "unknown":
         # Unconfigured install: the clearest place to say what is wrong and how to fix it.
-        lines.append(f"[bold red]no model configured[/] [dim {dim}]— run /model or hermes setup[/]")
-    else:
-        model_short = model.split("/")[-1].removesuffix(".gguf")
-        lines.append(f"[{accent}]{_short_label(model_short)}[/]{ctx_str}{nous_str}")
+        lines.append(f"[dim {dim}]Run /model or hermes setup[/]")
+    lines.append(f"[dim {dim}]{cwd}[/]")
+    if context_length:
+        lines.append(f"[dim {dim}]{_format_context_length(context_length)} context{pin}[/]")
     if os.getenv("HERMES_YOLO_MODE"):
         lines.append(f"[bold red]⚠ YOLO mode[/] [dim {dim}]— all approval prompts bypassed[/]")
-    lines.append(f"[dim {dim}]{cwd}[/]")
     if session_id:
         lines.append(f"[dim {_skin_color('session_border', '#8B8682')}]Session: {session_id}[/]")
     return lines
@@ -658,6 +649,44 @@ def _banner_tool_lines(
     return lines
 
 
+def _banner_model_stack_lines(model: str, provider: str | None, reasoning_config: dict | None,
+                              *, accent: str, dim: str) -> list[str]:
+    from rich.markup import escape
+
+    from hermes_cli.config import load_config_readonly
+    from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
+
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    def line(label, model_id, route, reasoning, missing):
+        model_id = model_id.strip() if isinstance(model_id, str) else ""
+        route = route.strip() if isinstance(route, str) else ""
+        if not model_id or model_id.lower() == "unknown":
+            value = f"[dim {dim}]{missing}[/]"
+        else:
+            effort = ("off" if mapping(reasoning).get("enabled") is False
+                      else mapping(reasoning).get("effort") or "default")
+            value = f"[{accent}]{escape(route or 'auto')} · {escape(model_id)}[/]"
+            value += f" [dim {dim}]@ {escape(str(effort))}[/]"
+        return f"[dim {dim}]{label}:[/] {value}"
+
+    config = _quiet(load_config_readonly, {})
+    auxiliary = mapping(config.get("auxiliary"))
+    if reasoning_config is None:
+        reasoning_config = resolve_reasoning_config(config, model)
+    delegation = mapping(config.get("delegation"))
+    child_reasoning = parse_reasoning_effort(delegation.get("reasoning_effort")) or reasoning_config
+    lines = [line("Main", model, provider, reasoning_config, "no model configured")]
+    lines.append(line("Delegation", delegation.get("model"), delegation.get("provider"),
+                      child_reasoning, "inherits main"))
+    for key in ("review", "compression", "vision"):
+        slot = mapping(auxiliary.get(key))
+        reasoning = child_reasoning if key == "review" else parse_reasoning_effort(slot.get("reasoning_effort"))
+        lines.append(line(key.capitalize(), slot.get("model"), slot.get("provider"), reasoning, "auto-resolved"))
+    return lines
+
+
 def _banner_skill_lines(skills_by_category: dict[str, list[str]], skills_enabled: bool, *, dim: str, text: str) -> list:
     """"Available Skills" body, sized to ~60% of the terminal width (the right grid column)."""
     if not skills_enabled:
@@ -677,7 +706,7 @@ def build_welcome_banner(
     console: "Console", model: str, cwd: str, tools: list[dict] | None = None, enabled_toolsets: list[str] | None = None,
     session_id: str | None = None, get_toolset_for_tool=None, context_length: int | None = None, provider: str | None = None,
     availability: dict[str, Any] | None = None, skills_by_category: dict[str, list[str]] | None = None,
-    context_pinned: bool = False, context_marker: str = "",
+    context_pinned: bool = False, context_marker: str = "", reasoning_config: dict | None = None,
 ):
     """Build and print a welcome banner with caduceus on left and info on right.
 
@@ -702,7 +731,8 @@ def build_welcome_banner(
     _bskin = _quiet(_active_skin)
     left_lines = ["", getattr(_bskin, "banner_hero", None) or HERMES_CADUCEUS, ""]
     left_lines += _banner_left_lines(model, cwd, session_id, context_length, provider, accent=accent, dim=dim,
-                                     context_pinned=context_pinned, context_marker=context_marker)
+                                     context_pinned=context_pinned, context_marker=context_marker,
+                                     reasoning_config=reasoning_config)
     right_lines = _banner_tool_lines(
         tools, availability.get("unavailable_toolsets", []), get_toolset_for_tool,
         lazy_tools=set(availability.get("lazy_tools", [])), disabled_tools=set(availability.get("disabled_tools", [])),

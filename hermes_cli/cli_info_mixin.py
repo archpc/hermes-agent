@@ -117,7 +117,8 @@ def banner_plan(cli, console) -> BannerPlan:
     return BannerPlan(store, inventory, ctx_len, dict(
         console=console, model=cli.model, cwd=os.getenv("TERMINAL_CWD", os.getcwd()),
         enabled_toolsets=cli.enabled_toolsets, session_id=cli.session_id, context_length=ctx_len,
-        provider=cli.provider, context_marker=agent_context_marker(agent) if agent is not None else ""))
+        provider=cli.provider, reasoning_config=getattr(cli, "reasoning_config", None),
+        context_marker=agent_context_marker(agent) if agent is not None else ""))
 
 
 class CLIInfoMixin:

@@ -1,5 +1,6 @@
 """Tests for banner toolset name normalization and skin color usage."""
 
+from threading import Event
 from unittest.mock import patch
 
 from rich.console import Console
@@ -81,3 +82,38 @@ def test_baked_banner_uses_live_identity(monkeypatch):
 
     monkeypatch.setattr(version_info, "get_code_identity", lambda: {"short_sha": "a1b2c3d4"})
     assert banner._baked_banner_state() == {"upstream": "a1b2c3d4", "local": "a1b2c3d4", "ahead": 0}
+
+
+def test_model_stack_banner_uses_session_override_and_configured_roles(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "model: {default: vendor/configured-main, provider: nous}\n"
+        "delegation: {model: vendor/delegate, provider: openrouter, reasoning_effort: low}\n"
+        "auxiliary:\n"
+        "  review: {model: 'local/reviewer[beta]', provider: custom}\n"
+        "  compression: {model: vendor/summarizer, provider: nous, reasoning_effort: false}\n"
+        "  vision: {model: '', provider: auto}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(banner, "format_banner_version_label", lambda: "test")
+    monkeypatch.setattr(banner, "get_latest_release_tag", lambda: None)
+    done = Event()
+    done.set()
+    monkeypatch.setattr(banner, "_update_check_done", done)
+    monkeypatch.setattr(banner, "get_update_result", lambda **_: None)
+    console = Console(record=True, force_terminal=False, color_system=None, width=160)
+    banner.build_welcome_banner(
+        console=console, model="vendor/session-override", provider="nous", cwd="/tmp/project",
+        availability={}, get_toolset_for_tool=lambda _: None, skills_by_category={},
+        reasoning_config={"effort": "high"},
+    )
+    output = console.export_text()
+    assert "Main: nous · vendor/session-override @ high" in output
+    assert "vendor/configured-main" not in output
+    assert "Delegation: openrouter · vendor/delegate @ low" in output
+    assert "Review: custom · local/reviewer[beta] @ low" in output
+    assert "Compression: nous · vendor/summarizer @ off" in output
+    assert "Vision: auto-resolved" in output
+    assert output.index("Main:") < output.index("Vision:") < output.index("/tmp/project")
+    assert output.index("Available Tools") < output.index("Available Skills")
+    assert "Nous Research" not in output
