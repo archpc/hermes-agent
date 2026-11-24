@@ -185,6 +185,13 @@ def _response_finish_reason(response: Any) -> str:
 # into every subsequent iterative-update prompt. (Ported from earendil-works/pi#7048 / commit 97fa14e39.)
 _TRUNCATED_SUMMARY_MARKER = "finish_reason=length"
 
+# The retry marker is prompt scaffolding, not source material. A summarizer can echo it into its
+# output (it sits in the user slot), so it is stripped before the summary is committed — otherwise a
+# cache-busting device would leak into every later iterative-update prompt.
+_SUMMARY_RETRY_MARKER_RE = re.compile(
+    r"\n*\[\s*summary\s+retry\s+[\d@.\-]+\s*:[^\]]*?\]", re.IGNORECASE | re.DOTALL
+)
+
 # A provider can return a natural-language refusal with finish_reason="stop". It is
 # non-empty, so the usual response validation accepts it, but it contains none of
 # the checkpoint needed to safely replace the compacted turns. Keep this narrow:
@@ -2174,6 +2181,7 @@ class ContextCompressor(
         # named in the user-visible warning and falls back to the main model (#116472).
         self._last_aux_resolved_model = None
         self._consecutive_timeout_failures = self._consecutive_truncation_failures = 0
+        self._summary_attempts_since_success = 0
         # Sustained-overload escalation bookkeeping (#123167): per-session, reset by success.
         self._consecutive_overload_aborts = 0
         self._last_summary_overload_degraded = False
@@ -2490,6 +2498,7 @@ class ContextCompressor(
             return
         self._summary_failure_cooldown_until, self._last_summary_error = 0.0, None
         self._consecutive_timeout_failures = self._consecutive_truncation_failures = 0
+        self._summary_attempts_since_success = 0
         self._cooldown_persist_failed = False
         ContextCompressor._durable_write(self, "clear_compression_failure_cooldown", "compression failure cooldown clear")
 
@@ -3500,6 +3509,33 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         routes through main-model fallback + cooldown instead of wiping the compacted turns."""
         # call_llm writes the route it actually selected; never pre-resolve a second, stale pair.
         _aux_route: dict[str, str] = {}
+        # A retry must not re-send the byte-identical request that just failed: OpenRouter's response
+        # cache keys on the body, so a truncated/refused/empty summary would be re-served from cache
+        # inside the TTL and the retry could only fail again. Every failure class lands in
+        # _last_summary_error (truncation and timeout also carry their own ladder counters), so that
+        # attribute is the class-independent signal. The attempt sequence makes SUCCESSIVE retries
+        # distinct from each other, not just from the first attempt.
+        # Durable attempts-since-success counter. Every failure class must bust the response-cache key,
+        # and neither _last_summary_error (cleared when a persisted cooldown row expires) nor the
+        # timeout/truncation ladder counters (only those two classes bump them) is a class-independent
+        # signal that survives a compressor rebind. This counter is persisted with the attempt state and
+        # only a successful summary resets it.
+        self._summary_attempts_since_success = int(getattr(self, "_summary_attempts_since_success", 0) or 0) + 1
+        # A persisted, armed cooldown is itself evidence of a prior failure. The counter lives in the
+        # in-memory attempt snapshot only, so after a process restart the cooldown row is what remains;
+        # its full-precision value makes the restarted process's first retry a different body too.
+        _armed = float(getattr(self, "_summary_failure_cooldown_until", 0) or 0)
+        _prior_failure = self._summary_attempts_since_success > 1 or bool(_armed)
+        _attempt_id = f"{self._summary_attempts_since_success}@{_armed:.6f}" if _armed else str(self._summary_attempts_since_success)
+        messages = list(messages)
+        if _prior_failure and messages:
+            messages[-1] = {
+                **messages[-1],
+                "content": (messages[-1].get("content") or "") + (
+                    f"\n\n[summary retry {_attempt_id}: the previous attempt on this same input "
+                    f"failed to produce a usable summary. Regenerate the complete structured summary.]"
+                ),
+            }
         call_kwargs: dict[str, Any] = {
             "task": "compression",
             "main_runtime": {
@@ -3580,6 +3616,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                 f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
                 f"token cap and the summary is incomplete {where}"
             )
+        # Strip echoed retry scaffolding so it cannot become part of the committed checkpoint.
+        content = _SUMMARY_RETRY_MARKER_RE.sub("", content).rstrip()
+        if not content.strip():
+            raise RuntimeError(f"Context compression LLM returned empty content {where}")
         return content
 
     def _generate_summary(
@@ -3663,6 +3703,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self._clear_compression_failure_cooldown()
         self._summary_model_fallen_back = False
         self._last_summary_error = None
+        self._summary_attempts_since_success = 0
         self._clear_terminal_summary_failures()
         # The provider answered a summary again: the sustained-overload budget restarts (#123167).
         self._reset_consecutive_overload_aborts()
