@@ -69,6 +69,8 @@ def _chat(*, platform="cli", client=None, tokens=150_000, provider="anthropic", 
     agent = SimpleNamespace(
         api_mode="anthropic_messages", _use_prompt_caching=True, _cache_disabled=False, _cache_ttl="1h",
         _interrupt_requested=False, _anthropic_client=client or _Client(), model="claude-opus-4-7",
+        # WS4: idle warming is opt-in; this module tests the opt-in idle/compaction/offload lifecycle.
+        _idle_warming_enabled=True,
         provider=provider, base_url=base_url, api_key="", session_api_calls=7, session_prompt_tokens=0,
         session_completion_tokens=0, session_total_tokens=0, session_input_tokens=0, session_output_tokens=0,
         session_cache_read_tokens=0, session_cache_write_tokens=0, session_reasoning_tokens=0, session_estimated_cost_usd=0.0,
@@ -183,7 +185,14 @@ def test_a_keep_alive_that_misses_twice_in_a_row_ends_warming():
     agent = _chat(client=_Client(read=0, write=119_950))
     warmer = pcl.get_prompt_cache_warmer(agent)
     assert _respond(agent, _request(), _WRITE_1H) is None
-    _fire(warmer)  # one real miss is retried
+    _fire(warmer)  # miss #1 retains its real write cost (> miss_cost), exhausting this turn's budget
+    _fire(warmer)
+    assert warmer._run is None
+    assert warmer.status["reason"] == "refreshes would cost more than the cache write they prevent"
+    assert len(agent._anthropic_client.calls) == 1
+    # A second user turn hits miss #2 in a row, disabling warming for the session
+    agent._user_turn_count = 2
+    assert _respond(agent, _request(), _WRITE_1H) is None
     _fire(warmer)
     assert warmer._run is None and warmer.status["reason"].startswith("cache refresh missed")
     assert len(agent._anthropic_client.calls) == 2

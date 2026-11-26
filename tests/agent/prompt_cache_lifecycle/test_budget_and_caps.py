@@ -356,7 +356,8 @@ def test_a_new_session_does_not_inherit_the_old_chats_spent_budget():
 
 
 def test_an_idle_budget_out_of_money_still_reaches_the_compaction_decision(monkeypatch):
-    agent = _chat()
+    # WS4: idle warming is opt-in; opt in here to exercise idle budget money exhaustion.
+    agent = _chat(_idle_warming_enabled=True)
     warmer = pcl.get_prompt_cache_warmer(agent)
     assert _respond(agent) is None
     pcl.end_turn_prompt_cache_warming(agent)

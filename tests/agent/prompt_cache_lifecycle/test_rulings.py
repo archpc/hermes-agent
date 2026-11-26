@@ -75,6 +75,8 @@ def _setup(monkeypatch, tmp_path):
 def _chat(client=None, **over):
     agent = SimpleNamespace(
         api_mode="anthropic_messages", _use_prompt_caching=True, _cache_disabled=False, _cache_ttl="1h",
+        # WS4: idle warming is opt-in; rulings 2 & 3 exercise opt-in idle warming alongside tool-wait warming.
+        _idle_warming_enabled=True,
         _interrupt_requested=False, _anthropic_client=client or _Client(), model="claude-opus-4-7",
         provider="anthropic", base_url="https://api.anthropic.com", api_key="", session_api_calls=7,
         session_prompt_tokens=0, session_completion_tokens=0, session_total_tokens=0, session_input_tokens=0,
@@ -158,18 +160,23 @@ def test_ruling_2_two_real_misses_in_a_row_end_warming_for_the_rest_of_the_sessi
     warmer = pcl.get_prompt_cache_warmer(agent)
     assert _respond(agent) is None
     pcl.end_turn_prompt_cache_warming(agent)
-    _fire(warmer)  # the first real miss is retried
+    _fire(warmer)  # miss #1 retains its real write cost (> miss_cost), so the next check ends turn 1's budget
     assert len(client.calls) == 1 and warmer._run is not None
     _fire(warmer)
-    assert len(client.calls) == 2 and warmer._run is None
+    assert len(client.calls) == 1 and warmer._run is None
     assert pcl.get_prompt_cache_warmer(agent).edge_decision(now=warmer._spent.due_at).compact == "due"  # the fallthrough still runs
 
-    agent._user_turn_count = 2  # the person sends another message, then goes idle again
+    agent._user_turn_count = 2  # turn 2: second real miss in a row disables warming for the session
+    assert _respond(agent) is None
+    pcl.end_turn_prompt_cache_warming(agent)
+    _fire(warmer)
+    assert len(client.calls) == 2 and warmer._run is None
+    agent._user_turn_count = 3
     _respond(agent)
     pcl.end_turn_prompt_cache_warming(agent)
     assert warmer._run is None, "a new user message re-armed warming after a miss"
     agent.context_compressor.compression_count = 1  # a compaction keeps the session, and its miss
-    agent._user_turn_count = 3
+    agent._user_turn_count = 4
     _respond(agent)
     assert warmer._run is None and len(client.calls) == 2
     assert warmer.status["reason"] == "prompt cache warming disabled for session: keep-alive missed"
@@ -177,7 +184,7 @@ def test_ruling_2_two_real_misses_in_a_row_end_warming_for_the_rest_of_the_sessi
     assert pcl.get_prompt_cache_warmer(agent).edge_decision(now=warmer._spent.due_at).compact != "budget_not_spent"  # steps 2/3 still decide
 
     agent.model = "claude-sonnet-4-6"  # /model: a different cache, warmed afresh
-    agent._user_turn_count = 4
+    agent._user_turn_count = 5
     assert _respond(agent, {**_REQUEST, "model": "claude-sonnet-4-6"}) is None
     assert not pcl.prompt_cache_warming_disabled(agent)
 

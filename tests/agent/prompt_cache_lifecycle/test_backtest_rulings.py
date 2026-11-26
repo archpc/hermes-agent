@@ -148,6 +148,11 @@ def test_1_an_upstream_switch_or_partial_read_is_not_a_miss_and_two_real_misses_
     for sent in range(1, 5):
         _fire(warmer)
         assert not pcl.prompt_cache_warming_disabled(agent), f"warming ended after keep-alive #{sent}"
+        # WS4: a full-prefix miss retains its real write cost (> miss_cost) and observed_warm_usd
+        # in the turn's budget, so a new user turn is needed before the next keep-alive can arm.
+        if warmer._run is None or warmer._evaluate(warmer._run).action != "warm":
+            agent._user_turn_count += 1
+            assert _respond(agent) is None
         assert warmer._run is not None
     _fire(warmer)
     assert len(client.calls) == 5 and warmer._run is None
@@ -159,7 +164,9 @@ def test_1_an_upstream_switch_or_partial_read_is_not_a_miss_and_two_real_misses_
 def _auto_chat(**over):
     from agent.prompt_cache_lifecycle.tier import adaptive_start_tier
 
-    agent = _chat(client=_Client([("chatcmpl-k", 119_997, 0)] * 10), _cache_ttl_auto=True, **over)
+    # WS4: idle warming is opt-in; this test exercises opt-in idle warming resuming after 1h upgrade.
+    agent = _chat(client=_Client([("chatcmpl-k", 119_997, 0)] * 10), _cache_ttl_auto=True,
+                  _idle_warming_enabled=True, **over)
     agent._cache_ttl = adaptive_start_tier(agent, "1h")
     return agent
 

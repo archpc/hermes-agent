@@ -56,6 +56,8 @@ def _agent(model):
     client = _Client()
     return SimpleNamespace(
         api_mode="chat_completions", _use_prompt_caching=False, _cache_disabled=False, _interrupt_requested=False,
+        # WS4: idle warming is opt-in; this module tests opt-in idle warming on OpenAI-spec routes.
+        _idle_warming_enabled=True,
         client=client, model=model, provider="nous", base_url="https://inference-api.nousresearch.com/v1",
         api_key="", session_api_calls=3, session_prompt_tokens=0, session_completion_tokens=0,
         session_total_tokens=0, session_input_tokens=0, session_output_tokens=0, session_cache_read_tokens=0,
