@@ -215,6 +215,58 @@ _SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
 # A catalog line is its tool's first sentence: built-in tools keep that sentence within this cap
 # and lead with the key capability (tests/tools/test_tool_search.py pins it), so no line clips.
 CATALOG_SUMMARY_MAX_CHARS = 80
+# MCP servers with more than this many tools auto-collapse to a single summary line with
+# deterministic domain keywords, even when full/names would fit inside the listing budget.
+MCP_AUTO_SUMMARY_THRESHOLD = 10
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_SUMMARY_STOP_WORDS = frozenset({
+    "a", "about", "action", "add", "after", "all", "also", "an", "and", "any", "api", "are",
+    "arg", "args", "as", "at", "based", "be", "before", "between", "both", "build", "by",
+    "call", "can", "change", "check", "clear", "close", "config", "convert", "create",
+    "current", "data", "delete", "details", "disable", "do", "does", "dump", "each", "edit",
+    "enable", "exec", "execute", "existing", "export", "fetch", "find", "for", "format",
+    "from", "full", "function", "get", "give", "given", "handle", "has", "have", "helper",
+    "id", "ids", "if", "import", "in", "info", "init", "input", "into", "invoke", "is", "it",
+    "item", "items", "its", "list", "load", "make", "may", "mcp", "method", "mode", "modify",
+    "more", "most", "must", "name", "names", "new", "no", "not", "object", "objects", "of",
+    "on", "one", "only", "op", "open", "operation", "option", "options", "or", "other",
+    "output", "over", "param", "parameter", "parameters", "params", "parse", "patch", "per",
+    "perform", "post", "process", "put", "query", "raw", "read", "remove", "reset", "result",
+    "results", "return", "returns", "run", "save", "search", "send", "server", "set",
+    "should", "show", "some", "specific", "specified", "start", "state", "status", "stop",
+    "such", "take", "than", "that", "the", "their", "then", "there", "these", "they", "this",
+    "through", "to", "tool", "tools", "two", "type", "types", "under", "up", "update", "use",
+    "used", "using", "value", "values", "via", "view", "when", "where", "which", "while",
+    "who", "will", "with", "within", "without", "would", "write", "you", "your",
+})
+
+
+def _extract_domain_keywords(label: str, tools_raw: list[tuple[str, str]],
+                             max_keywords: int = 7) -> list[str]:
+    """Extract deterministic domain keywords from a server's tool names and descriptions.
+
+    Excludes stop words, generic verbs, numeric/single-char tokens, and the server label
+    itself. Ranked by frequency descending then lexicographical ascending for byte-stable
+    prompt caching.
+    """
+    excluded = set(_SUMMARY_STOP_WORDS)
+    label_lower = label.lower()
+    if label_lower:
+        excluded.add(label_lower)
+        excluded.update(tok.lower() for tok in _TOKEN_RE.findall(label_lower))
+    counts: Counter[str] = Counter()
+    for name, desc in tools_raw:
+        clean_name = name.removeprefix("mcp__")
+        if label_lower and clean_name.lower().startswith(f"{label_lower}__"):
+            clean_name = clean_name[len(label_lower) + 2:]
+        blob = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", f"{clean_name} {desc}")
+        for raw_tok in _TOKEN_RE.findall(blob):
+            tok = raw_tok.lower()
+            if len(tok) < 2 or tok.isdigit() or tok in excluded:
+                continue
+            counts[tok] += 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [word for word, _ in ranked[:max_keywords]]
 
 
 def _short_desc(description: str, max_chars: int = CATALOG_SUMMARY_MAX_CHARS) -> str:
@@ -271,13 +323,20 @@ def build_catalog_listing_with_form(
     and tools) so the block is byte-stable — the request prefix stays cacheable. Degradation
     is PER SERVER, largest first: one huge server must not cost a small one its listing."""
     groups: dict[str, list[tuple[str, str]]] = {}
+    group_raw: dict[str, list[tuple[str, str]]] = {}
+    mcp_labels: set[str] = set()
     for td in deferrable:
         fn = _fn(td)
         name = fn.get("name", "")
         if name:
             # _classify_source gives ("other", "") when unregistered; the label of "" is "other".
-            label = _listing_group_label(_classify_source(name)[1])
-            groups.setdefault(label, []).append((name, _short_desc(fn.get("description", ""))))
+            source_kind, source_name = _classify_source(name)
+            label = _listing_group_label(source_name)
+            raw_desc = fn.get("description", "") or ""
+            groups.setdefault(label, []).append((name, _short_desc(raw_desc)))
+            group_raw.setdefault(label, []).append((name, raw_desc))
+            if source_kind == "mcp":
+                mcp_labels.add(label)
     unavailable = hidden_declared_sources()
     if not groups and not unavailable:
         return None, "none"
@@ -286,8 +345,10 @@ def build_catalog_listing_with_form(
         """Render one server's block. mode: 'full' | 'names' | 'summary'."""
         tools = sorted(groups[label])
         if mode == "summary":
+            keywords = _extract_domain_keywords(label, group_raw[label])
+            domain_hint = f"domains: {', '.join(keywords)}; " if keywords else ""
             return (f"{label} ({len(tools)} tools — names not listed; "
-                    f"discover via `{TOOL_SEARCH_NAME}`)")
+                    f"{domain_hint}discover via `{TOOL_SEARCH_NAME}`)")
         if mode == "full":
             lines = [f"- {name}: {desc}" if desc else f"- {name}" for name, desc in tools]
         else:
@@ -320,14 +381,31 @@ def build_catalog_listing_with_form(
         text = "\n".join([header] + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
-    for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
-        text = assemble_if_fits({lbl: mode for lbl in groups})
+    auto_summarized = {
+        lbl for lbl in groups
+        if lbl in mcp_labels and len(groups[lbl]) > MCP_AUTO_SUMMARY_THRESHOLD
+    }
+    if not auto_summarized:
+        for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
+            text = assemble_if_fits({lbl: mode for lbl in groups})
+            if text is not None:
+                return text, mode
+    elif len(auto_summarized) == len(groups):
+        text = assemble_if_fits({lbl: "summary" for lbl in groups})
         if text is not None:
-            return text, mode
-    # 3. Collapse the LARGEST rendered groups first (deterministic: size then label); the servers
-    # left uncollapsed get their full lines back when those fit, else names-only.
-    summarized: set[str] = set()
-    for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
+            return text, "groups"
+    else:
+        for rest in ("full", "names"):
+            text = assemble_if_fits({
+                g: "summary" if g in auto_summarized else rest for g in groups
+            })
+            if text is not None:
+                return text, "mixed"
+    # 3. Collapse the LARGEST remaining rendered groups first (deterministic: size then label);
+    # the servers left uncollapsed get their full lines back when those fit, else names-only.
+    summarized: set[str] = set(auto_summarized)
+    remaining = [lbl for lbl in groups if lbl not in summarized]
+    for lbl in sorted(remaining, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
         summarized.add(lbl)
         for rest in ("full", "names"):
             text = assemble_if_fits({g: "summary" if g in summarized else rest for g in groups})
