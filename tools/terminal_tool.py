@@ -176,11 +176,11 @@ from tools.environments.base import EnvironmentConnectionError
 
 
 # Tool description for LLM
-TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The working directory, files and exported variables persist between calls: activate a virtualenv or export once, not before every command.
+TERMINAL_TOOL_DESCRIPTION = """Run shell commands on configured OS/shell/backend. CWD, files, and exported vars persist (activate venv/export once).
 
-Use read_file, search_files, patch and write_file instead of cat/head/tail, grep/find/ls, sed/awk and echo/heredoc. Output is auto-truncated with the full text saved to a file; never pipe through head/tail to shorten it.
+Use read_file/search_files/patch/write_file instead of cat/head/tail/grep/find/ls/sed/awk/echo. Output auto-truncates (full saved to file); never pipe through head/tail.
 
-Foreground (default) returns as soon as the command finishes. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop. Health-check a background server in a separate call and manage jobs with process_manage. When a command changes directory, trust the result's "cwd" instead of prefixing later commands with cd."""
+Foreground (default) returns on exit; run fixed waits in foreground (no background sleep/poll). Health-check servers separately; manage jobs with process_manage. Trust result "cwd" after cd."""
 
 # Environment lifecycle state.
 _active_environments: dict[str, Any] = {}
@@ -1728,25 +1728,25 @@ TERMINAL_SCHEMA = {
             "command": {"type": "string"},
             "background": {
                 "type": "boolean",
-                "description": "Only for commands that must keep running after this call returns; returns a session_id.",
+                "description": "Run in background (only if it must outlive call); returns session_id.",
                 "default": False
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+                "description": f"Max seconds (default 180, fg max {FOREGROUND_MAX_TIMEOUT}). >{FOREGROUND_MAX_TIMEOUT}s auto-runs in background with notify_on_complete=true.",
                 "minimum": 1
             },
             "workdir": {
                 "type": "string",
-                "description": "Absolute working directory for this command only."
+                "description": "Absolute CWD for this command only."
             },
             "pty": {
                 "type": "boolean",
-                "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
+                "description": "With background=true: PTY for interactive CLIs; drive via process_manage write/submit (local only).",
                 "default": False
             },
             "notify": {
-                "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons.",
+                "description": "With background=true: true notifies on exit (bounded jobs); ['pattern', ...] notifies once on match (never-exiting). Omit for servers.",
                 "anyOf": [
                     {"type": "boolean"},
                     {"type": "array", "items": {"type": "string"}}
@@ -1756,12 +1756,12 @@ TERMINAL_SCHEMA = {
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": "With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off.",
+                "description": "With background=true: notify every N>=60s with new output (skips quiet). Bounded jobs only, never servers; implies notify=true (0=off).",
             },
             "persist_on_release": {
                 "type": "boolean",
                 "default": False,
-                "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."
+                "description": "With background=true: survive session end, /new, cleanup (not host exit). Only if user wants job to outlive chat."
             }
             # Legacy aliases (unadvertised, still accepted): notify_on_complete
             # (bool) and watch_patterns (list). notify=true|[...] maps onto

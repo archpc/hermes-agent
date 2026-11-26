@@ -1,10 +1,10 @@
 {
-  "description": "Create, update or delete skills: your procedural memory for recurring tasks. The operations apply atomically — any failure rolls every touched skill back. Ops: create (lands in the profile's skills directory or configured skills.create_dir; must precede that skill's other ops), patch (targeted old_string/new_string fix — preferred), write_file/remove_file (supporting files), delete (sole op only). Existing skills are modified wherever they live. Description: max 60 chars, 'Use when <trigger>. <behavior>.', never the category name (the index shows it). Write lessons, not logs: imperative rule + why, no PR numbers/dates/incident narration, one rule per lesson, references/ named by topic (extend before adding). skill_view() shows format conventions.",
+  "description": "Create, update, or delete skills (procedural memory). Ops apply atomically (failure rolls back all). Ops: create (to profile skills dir or skills.create_dir; must precede other ops on skill), patch (old_string/new_string — preferred), write_file/remove_file (supporting files), delete (sole op). Existing skills edited in place. Description: <=60c, 'Use when <trigger>. <behavior>.', no category. Lessons: rule + why; no logs/dates/PRs; topic-named references/. See skill_view().",
   "name": "skill_manage",
   "parameters": {
     "properties": {
       "operations": {
-        "description": "Ordered ops (a single edit is a list of one); each names its target skill (lowercase, hyphens/underscores, max 64 chars). Each action is its own shape; another action's text slot is invalid.",
+        "description": "Ordered ops (1-item list for single edit); target skill <=64c [a-z0-9._-].",
         "items": {
           "anyOf": [
             {
@@ -17,11 +17,11 @@
                   "type": "string"
                 },
                 "category": {
-                  "description": "Optional category subdir (e.g. 'devops').",
+                  "description": "Category subdir (e.g. 'devops').",
                   "type": "string"
                 },
                 "content": {
-                  "description": "Full SKILL.md text (YAML frontmatter + markdown body).",
+                  "description": "Full SKILL.md (YAML frontmatter + body).",
                   "type": "string"
                 },
                 "name": {
@@ -45,22 +45,22 @@
                   "type": "string"
                 },
                 "file_path": {
-                  "description": "Optional supporting file (write_file's shape); default SKILL.md.",
+                  "description": "Supporting file; default SKILL.md.",
                   "type": "string"
                 },
                 "name": {
                   "type": "string"
                 },
                 "new_string": {
-                  "description": "Replacement; empty string deletes the match.",
+                  "description": "Replacement (empty deletes).",
                   "type": "string"
                 },
                 "old_string": {
-                  "description": "Text to find (same matching semantics as the patch tool).",
+                  "description": "Exact text to find (patch semantics).",
                   "type": "string"
                 },
                 "replace_all": {
-                  "description": "Replace all occurrences (default false).",
+                  "description": "Replace all (default false).",
                   "type": "boolean"
                 }
               },
@@ -82,7 +82,7 @@
                   "type": "string"
                 },
                 "content": {
-                  "description": "Full SKILL.md rewrite (REPLACES the whole file; last resort — read it via skill_view() first).",
+                  "description": "Full SKILL.md rewrite (last resort; read via skill_view() first).",
                   "type": "string"
                 },
                 "name": {
@@ -106,11 +106,11 @@
                   "type": "string"
                 },
                 "file_content": {
-                  "description": "Full text of the supporting file.",
+                  "description": "Supporting file text.",
                   "type": "string"
                 },
                 "file_path": {
-                  "description": "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading slash, never absolute; first segment references/, templates/, scripts/, or assets/.",
+                  "description": "Relative path (references/, templates/, scripts/, assets/), e.g. 'references/api.md'; never absolute.",
                   "type": "string"
                 },
                 "name": {
@@ -135,7 +135,7 @@
                   "type": "string"
                 },
                 "file_path": {
-                  "description": "Supporting file (write_file's shape).",
+                  "description": "Relative supporting file path.",
                   "type": "string"
                 },
                 "name": {
@@ -153,7 +153,7 @@
               "additionalProperties": false,
               "properties": {
                 "absorbed_into": {
-                  "description": "Curator consolidation only: umbrella skill that absorbed this one (must exist).",
+                  "description": "Curator consolidation: existing umbrella skill.",
                   "type": "string"
                 },
                 "action": {
