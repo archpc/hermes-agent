@@ -234,7 +234,19 @@ def activity_text(cli) -> str:
     if getattr(cli, "_command_running", False):
         return str(getattr(cli, "_command_status", "") or "")
     text = str(getattr(cli, "_spinner_text", "") or "").strip()
-    return text or (t("cli.modern.working") if getattr(cli, "_agent_running", False) else "")
+    if text:
+        return text
+    if getattr(cli, "_agent_running", False):
+        phase = getattr(cli, "_activity_phase", "")
+        last_tool = str(getattr(cli, "_last_completed_tool", "") or "").strip()
+        if phase == "waiting":
+            return f"Waiting for model · last: {last_tool}" if last_tool else "Waiting for model"
+        if phase == "streaming":
+            return f"Streaming · last: {last_tool}" if last_tool else "Streaming"
+        if phase == "compacting":
+            return "Compacting context…"
+        return t("cli.modern.working")
+    return ""
 
 
 def _turn_elapsed(cli) -> str:
@@ -243,6 +255,39 @@ def _turn_elapsed(cli) -> str:
         return ""
     from cli import format_duration_compact
     return format_duration_compact(max(0.0, time.time() - float(started)))
+
+
+def _elapsed_label(cli, *, allow_step_and_turn: bool = True) -> str:
+    """Return step/turn elapsed label (e.g. ``12s / 1m40s`` when space allows, else turn elapsed)."""
+    from cli import format_duration_compact
+    started = getattr(cli, "_prompt_start_time", None)
+    turn_s = max(0.0, time.time() - float(started)) if started is not None else None
+    t0 = getattr(cli, "_tool_start_time", 0.0) or getattr(cli, "_phase_start_time", 0.0) or 0.0
+    step_s = max(0.0, time.monotonic() - float(t0)) if t0 > 0 else None
+    if (
+        allow_step_and_turn
+        and step_s is not None
+        and turn_s is not None
+        and step_s >= 5.0
+        and turn_s > step_s + 1.0
+    ):
+        return f"{format_duration_compact(step_s)} / {format_duration_compact(turn_s)}"
+    if turn_s is not None:
+        return format_duration_compact(turn_s)
+    if step_s is not None and step_s >= 1.0:
+        return format_duration_compact(step_s)
+    return ""
+
+
+def _quiet_label(cli) -> str:
+    """Return ``quiet Ns`` when no observable runtime event arrived for >=15s during an active turn."""
+    if not getattr(cli, "_agent_running", False):
+        return ""
+    last_ev = getattr(cli, "_last_event_time", 0.0) or 0.0
+    if last_ev <= 0:
+        return ""
+    quiet_s = time.monotonic() - float(last_ev)
+    return f"quiet {int(quiet_s)}s" if quiet_s >= 15.0 else ""
 
 
 def rule_style() -> str:
@@ -268,19 +313,46 @@ def top_rule_fragments(cli) -> list:
     width = max(10, cli._get_tui_terminal_width())
     rule, accent = rule_style(), f"fg:{_skin_hex('ui_accent', '#FFBF00')} bold"
     busy = getattr(cli, "_agent_running", False) or getattr(cli, "_command_running", False)
+    title = cli._get_status_bar_session_title()
+    right = [(rule, " "), (f"fg:{_skin_hex('ui_label', '#DAA520')}", title), (rule, " ─")] if title else []
     left: list = []
     if busy:
         frame = _SPIN[int(time.monotonic() * 10) % len(_SPIN)]
-        left = [(rule, "── "), (accent, frame + " "), ("", activity_text(cli))]
-        # Classic's spinner suffix: turn time and the streamed-token count (``↓ 547 tok``).
-        for extra in (_turn_elapsed(cli), cli._spinner_token_flow()):
-            if extra:
-                left.append(("class:status-bar-dim bg:default", f" · {extra}"))
-        left.append((rule, " "))
-    title = cli._get_status_bar_session_title()
-    right = [(rule, " "), (f"fg:{_skin_hex('ui_label', '#DAA520')}", title), (rule, " ─")] if title else []
+        prefix = [(rule, "── "), (accent, frame + " ")]
+
+        def _build_suffix(allow_step_and_turn: bool) -> list:
+            items = []
+            for extra in (
+                _elapsed_label(cli, allow_step_and_turn=allow_step_and_turn),
+                _quiet_label(cli),
+                cli._spinner_token_flow(),
+            ):
+                if extra:
+                    items.append(("class:status-bar-dim bg:default", f" · {extra}"))
+            return items
+
+        suffix = _build_suffix(True)
+        prefix_w = sum(cli._status_bar_display_width(text) for _, text in prefix)
+        suffix_w = sum(cli._status_bar_display_width(text) for _, text in suffix)
+        right_w = sum(cli._status_bar_display_width(text) for _, text in right)
+        # Drop session title first if it would starve the live activity text.
+        if right and (width - prefix_w - suffix_w - 1 - right_w - 1) < 16:
+            right, right_w = [], 0
+        reserved = prefix_w + suffix_w + 1 + (right_w + 1 if right else 0)
+        act_budget = max(0, width - reserved)
+        if act_budget < 12:
+            suffix = _build_suffix(False)
+            suffix_w = sum(cli._status_bar_display_width(text) for _, text in suffix)
+            reserved = prefix_w + suffix_w + 1 + (right_w + 1 if right else 0)
+            act_budget = max(0, width - reserved)
+
+        act = activity_text(cli)
+        if cli._status_bar_display_width(act) > act_budget:
+            act = cli._trim_status_bar_text(act, act_budget)
+        left = prefix + [("", act)] + suffix + [(rule, " ")]
+
     used = sum(cli._status_bar_display_width(text) for _, text in left + right)
-    if used >= width:
+    if used >= width and right:
         right, used = [], sum(cli._status_bar_display_width(text) for _, text in left)
     return _fit(cli, left + [(rule, "─" * max(0, width - used))] + right, width)
 
