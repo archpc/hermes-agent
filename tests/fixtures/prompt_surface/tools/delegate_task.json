@@ -46,6 +46,13 @@
               "properties": {},
               "required": [],
               "type": "object"
+            },
+            "skills": {
+              "description": "Optional skill names to preload into this child's task message.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
