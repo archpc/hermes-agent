@@ -551,7 +551,7 @@ def _build_children(
         _raw_skills = t.get("skills")
         if isinstance(_raw_skills, str):
             _raw_skills = [_raw_skills]
-        if isinstance(_raw_skills, list):
+        if isinstance(_raw_skills, (list, tuple)):
             _t_skills = [s.strip() for s in _raw_skills if isinstance(s, str) and s.strip()]
             if _t_skills:
                 child._delegate_skills = _t_skills

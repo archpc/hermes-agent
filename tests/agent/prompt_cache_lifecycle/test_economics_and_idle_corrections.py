@@ -108,8 +108,10 @@ def test_miss_expenditure_is_not_erased_by_uncharge_miss():
         last_billed_usd=0.25,
     )
     warmer._uncharge_miss(run)
-    # Real expenditure must NOT be subtracted back out of budget.spent_usd
+    # Real expenditure must NOT be subtracted back out of budget.spent_usd,
+    # while last_warm_usd is reset so a transient miss's write bill does not poison observed_warm_usd.
     assert budget.spent_usd >= 0.50
+    assert budget.last_warm_usd == 0.0
 
     # Same invariant for in-turn tool-wait spend
     tool_run = _Run(

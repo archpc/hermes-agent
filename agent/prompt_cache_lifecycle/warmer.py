@@ -618,9 +618,11 @@ class PromptCacheWarmer:
         """Retain actual billed miss expenditure in ``budget.spent_usd`` and ``run.tool_spent_usd``.
 
         Previously subtracted the miss cost back out, hiding real billed expenditure and
-        allowing repeated misses to exceed ``miss_cost``. Only ``last_billed_usd`` is cleared."""
+        allowing repeated misses to exceed ``miss_cost``. Reset ``last_warm_usd`` so a
+        transient miss's write bill does not poison the next ``observed_warm_usd`` floor."""
         with self._lock:
             run.last_billed_usd = None
+            run.budget.last_warm_usd = 0.0
 
     def _disable_warming(self, run: _Run) -> None:
         from agent.prompt_cache_clock import _route_key
