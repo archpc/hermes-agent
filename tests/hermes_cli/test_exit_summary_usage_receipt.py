@@ -312,3 +312,18 @@ class TestExitSummaryUsageReceipt:
         out = capsys.readouterr().out
         assert "Usage:          500 tokens (400 in, 100 out) · $0.0120" in out
         assert "0.0600" not in out
+
+    def test_reasoning_tokens_not_double_counted_in_total(self, capsys, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        sid = "20261126_000010_reasoning"
+        with open_persistence(profile_scope()) as store:
+            _seed_session(store, sid)
+            _record_direct(store, sid, inp=1000, out=500, reasoning=200, cost=0.0420)
+            store.usage.flush_usage()
+
+            cli_obj = _make_cli(sid, session_db=store)
+            with patch("hermes_cli.profiles.get_active_profile_name", return_value="default"):
+                cli_obj._print_exit_summary(clear_screen=False)
+
+        out = capsys.readouterr().out
+        assert "Usage:          1,500 tokens (1,000 in, 500 out, incl. 200 reasoning) · $0.0420" in out

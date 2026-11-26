@@ -139,7 +139,6 @@ class UsageBucket:
             + self.tokens.output_tokens
             + self.tokens.cache_read_tokens
             + self.tokens.cache_write_tokens
-            + self.tokens.reasoning_tokens
         )
 
 
