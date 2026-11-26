@@ -212,8 +212,38 @@ def _build_child_system_prompt(
         )
     return "\n".join(parts)
 
-def child_task_message(goal: str, context: Optional[str]) -> str:
-    """The child's first user turn: the parent's context, then the goal.
+def _preload_child_skills(skills: Optional[list[str]]) -> str:
+    """Resolve parent-selected skill names into preloaded skill blocks; fail-soft on unknown/disabled skills."""
+    if not skills:
+        return ""
+    if isinstance(skills, str):
+        skills = [skills]
+    if not isinstance(skills, (list, tuple)):
+        return ""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in skills:
+        if isinstance(raw, str):
+            name = raw.strip()
+            if name and name not in seen:
+                seen.add(name)
+                cleaned.append(name)
+    if not cleaned:
+        return ""
+    try:
+        from agent.skill_commands import build_preloaded_skills_prompt
+
+        prompt_text, _loaded, missing = build_preloaded_skills_prompt(cleaned)
+        if missing:
+            logger.debug("subagent: preloaded skill(s) not found or disabled, skipped: %s", ", ".join(missing))
+        return prompt_text.strip()
+    except Exception as exc:
+        logger.debug("subagent: skill preload failed (%s); continuing without preloaded skills", exc)
+        return ""
+
+
+def child_task_message(goal: str, context: Optional[str], *, skills: Optional[list[str]] = None) -> str:
+    """The child's first user turn: the parent's context, optional preloaded skills, then the goal.
 
     Context first, so siblings given one brief send the same leading bytes, and registered as the
     message's stable prefix, which gives it a cache breakpoint of its own on marker routes. Every
@@ -221,13 +251,23 @@ def child_task_message(goal: str, context: Optional[str]) -> str:
     "shared" test cannot see. Scaffolds in use are refreshed on every request, so a wide fan-out
     evicts only idle ones (one re-write when that session resumes).
     """
-    if not (context and context.strip()):
+    skills_text = _preload_child_skills(skills)
+    has_context = bool(context and context.strip())
+    if not has_context and not skills_text:
         return goal
     from agent.prompt_cache_boundary import register_stable_prefix
 
-    prefix = f"CONTEXT:\n{context}\n\nTASK:\n"
-    register_stable_prefix(prefix)
-    return prefix + goal
+    if has_context and skills_text:
+        context_prefix = f"CONTEXT:\n{context}\n\n"
+        register_stable_prefix(context_prefix)
+        return f"{context_prefix}SKILLS:\n{skills_text}\n\nTASK:\n{goal}"
+    if has_context:
+        prefix = f"CONTEXT:\n{context}\n\nTASK:\n"
+        register_stable_prefix(prefix)
+        return prefix + goal
+    skills_prefix = f"SKILLS:\n{skills_text}\n\nTASK:\n"
+    register_stable_prefix(skills_prefix)
+    return f"{skills_prefix}{goal}"
 
 
 def _resolve_workspace_hint(parent_agent) -> Optional[str]:
