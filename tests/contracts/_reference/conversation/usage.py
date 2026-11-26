@@ -446,5 +446,9 @@ class InMemoryUsageRepository:
         tables["route_clock"] += 1
         tables["route_last_write"][key] = time.time()
 
+    def session_usage_receipt(self, session_id: SessionId):
+        from persistence.conversation.usage import SessionUsageReceipt
+        return SessionUsageReceipt()
+
 
 register_repository("usage", InMemoryUsageRepository)

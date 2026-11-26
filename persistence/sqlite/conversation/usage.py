@@ -6,8 +6,8 @@ from typing import Any, Mapping, Optional
 
 from persistence import SessionId
 from persistence.conversation.usage import (
-    AuxiliaryTaskUsage, BillingRoute, PromptCacheClockRecord, RouteUsage, TokenCounts, UsageDelta, UsageTotals,
-    UsageTotalsQuery,
+    AuxiliaryTaskUsage, BillingRoute, PromptCacheClockRecord, RouteUsage, SessionUsageReceipt, TokenCounts,
+    UsageBucket, UsageDelta, UsageTotals, UsageTotalsQuery,
 )
 
 from .._backend import SQLiteStore, register_repository
@@ -15,7 +15,7 @@ from .._holder import StoreHolder, set_token_delta_applier
 from ._store.sessions import get_recent_session_model_route
 from ._store.usage import (
     auxiliary_usage_by_task, get_prompt_cache_clock, prompt_cache_generation, record_auxiliary_usage,
-    update_session_billing_route, update_token_counts, usage_totals,
+    session_usage_receipt, update_session_billing_route, update_token_counts, usage_totals,
 )
 from ._errors import refusals
 
@@ -114,6 +114,32 @@ class SQLiteUsageRepository:
                 estimated_cost_usd=float(row["estimated_cost_usd"]))
             for task, row in rows.items()
         }
+
+    def session_usage_receipt(self, session_id: SessionId) -> SessionUsageReceipt:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            raw = session_usage_receipt(holder, session_id)
+
+        def _to_bucket(d: dict[str, Any]) -> UsageBucket:
+            return UsageBucket(
+                tokens=TokenCounts(
+                    input_tokens=int(d["input_tokens"]),
+                    output_tokens=int(d["output_tokens"]),
+                    cache_read_tokens=int(d["cache_read_tokens"]),
+                    cache_write_tokens=int(d["cache_write_tokens"]),
+                    reasoning_tokens=int(d["reasoning_tokens"]),
+                ),
+                api_call_count=int(d["api_call_count"]),
+                known_cost_usd=float(d["known_cost_usd"]),
+                has_known_cost=bool(d["has_known_cost"]),
+                has_unknown_cost=bool(d["has_unknown_cost"]),
+            )
+
+        return SessionUsageReceipt(
+            direct=_to_bucket(raw["direct"]),
+            auxiliary=_to_bucket(raw["auxiliary"]),
+            delegated=_to_bucket(raw["delegated"]),
+        )
 
     def prompt_cache_clock(self, session_id: SessionId) -> Optional[PromptCacheClockRecord]:
         holder = self._store.holder()
