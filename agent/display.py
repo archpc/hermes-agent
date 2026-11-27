@@ -359,7 +359,7 @@ _PRIMARY_ARGS = {
     "browser_click": "ref", "browser_type": "text", "image_generate": "prompt", "text_to_speech": "text",
     "vision_analyze": "question", "skill_view": "name", "skills_list": "category", "cronjob_manage": "action",
     "execute_code": "code", "browser_exec": "code", "delegate_task": "goal",
-    "skill_manage": "name",
+    "skill_manage": "name", "escalate": "reason",
 }
 _FALLBACK_PREVIEW_KEYS = ("query", "text", "command", "path", "name", "prompt", "code", "goal")
 
@@ -1244,6 +1244,28 @@ def _cute_scroll(a: dict, _r) -> str:
     return _cute_row(f"{_SCROLL_ARROWS.get(direction, '↓')} ", "scroll", label)
 
 
+def _cute_escalate(a: dict, r: Any) -> str:
+    data = r if isinstance(r, dict) else safe_json_loads(r)
+    reason = str((data.get("reason") if isinstance(data, dict) else None) or a.get("reason") or "escalate").strip()
+    parts = [reason]
+    if isinstance(data, dict):
+        model = str(data.get("model") or "").strip()
+        outcome = str(data.get("outcome") or data.get("status") or "").strip()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        tok = usage.get("total_tokens")
+        cost = usage.get("cost_usd")
+        if model:
+            parts.append(model)
+        if outcome:
+            parts.append(outcome)
+        if isinstance(tok, int) and tok > 0:
+            parts.append(f"{tok:,} tok")
+        if isinstance(cost, (int, float)):
+            parts.append(f"${cost:.4f}")
+    detail = _cute_trunc(" · ".join(parts))
+    return _CuteRow(f"┊ 🧭 {'escalate':9} {detail}", "🧭", "escalate", detail)
+
+
 # Completion-line renderers: tool -> f(args, result) -> "┊ {emoji} {verb:9} {detail}" (duration appended by caller).
 _CUTE_LINES = {
     "web_search": lambda a, r: _cute_row("🔍", "search", _cute_trunc(a.get("query", ""))),
@@ -1279,6 +1301,7 @@ _CUTE_LINES = {
     "execute_code": _cute_execute_code,
     "browser_exec": _cute_browser_exec,
     "delegate_task": _cute_delegate,
+    "escalate": _cute_escalate,
 }
 
 
