@@ -884,8 +884,8 @@ def socket_safe_tmpdir() -> str:
     ``TMPDIR`` never does and a deep profile home may not, so those fall back to the OS
     default root for sockets only (everything else stays in the scratch dir)."""
     import tempfile
-    if sys.platform == "darwin":
-        return "/tmp"  # no-tmp: ok — AF_UNIX 104-byte socket path limit on darwin
+    if sys.platform == "darwin" or sys.platform.startswith("freebsd"):
+        return "/tmp"  # no-tmp: ok — AF_UNIX 104-byte socket path limit on darwin/freebsd
     candidate = tempfile.gettempdir()
     if len(candidate) <= SOCKET_TMPDIR_MAX_LEN or not os.path.isdir("/tmp"):  # no-tmp: ok — probe, not a write target
         return candidate

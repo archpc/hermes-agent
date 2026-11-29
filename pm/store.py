@@ -162,6 +162,8 @@ def current_target() -> str:
         return f"win32-{arch}"
     if sys.platform == "darwin":
         return f"darwin-{arch}"
+    if sys.platform.startswith("freebsd"):
+        return f"freebsd-{arch}"
     if _is_bionic_libc():
         return f"linux-{arch}-bionic"
     if _is_musl_libc():

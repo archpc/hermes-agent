@@ -34,7 +34,7 @@ def normalize_arch(raw: str | None) -> str:
 @functools.cache
 def os_family() -> str:
     """Return the current platform identifier."""
-    return sys.platform
+    return "freebsd" if sys.platform.startswith("freebsd") else sys.platform
 
 
 @functools.cache
@@ -166,6 +166,8 @@ def cpu_model() -> str:
         return _winreg_str(_CPU_KEY, "ProcessorNameString")
     if sys.platform == "darwin":
         return _sysctl_str(b"machdep.cpu.brand_string")
+    if sys.platform.startswith("freebsd"):
+        return _sysctl_str(b"hw.model")
     return parse_cpuinfo(_read_text("/proc/cpuinfo"), device_tree_model=_read_text("/proc/device-tree/model", 512))
 
 
@@ -239,6 +241,8 @@ def ram_total_bytes() -> int | None:
             return _windows_ram_total()
         if sys.platform == "darwin":
             return _sysctl_u64(b"hw.memsize") or None
+        if sys.platform.startswith("freebsd"):
+            return _sysctl_u64(b"hw.physmem") or None
     except (AttributeError, OSError, TypeError, ValueError):
         return None
     return parse_meminfo_total(_read_text("/proc/meminfo", 4096))

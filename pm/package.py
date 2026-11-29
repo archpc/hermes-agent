@@ -118,7 +118,12 @@ class Package:
             return f"cannot determine host glibc version: {exc}"
 
     def missing_reason(self, target: str) -> Optional[str]:
-        return self.gaps.get(target)
+        reason = self.gaps.get(target)
+        if reason is not None:
+            return reason
+        if target.startswith("freebsd-") and not isinstance(self, StatePackage):
+            return "PM does not ship prebuilt FreeBSD binaries; install via pkg"
+        return None
 
     def is_optional(self, target: str) -> bool:
         return self.optional or target in self.on_demand

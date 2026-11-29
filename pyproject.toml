@@ -67,7 +67,7 @@ dependencies = [
   # arrangement dated to the package's uv exclude-newer quarantine, which
   # has long expired). PM's doc-extract extra repairs lean/broken installs
   # from this same dependency declaration.
-  "firecrawl-anydoc==0.2.4; python_version >= '3.14'",
+  "firecrawl-anydoc==0.2.4; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # Bumped from 2.12.5 to 2.13.4 to pull in pydantic-core 2.46.4.
   # pydantic-core 2.41.5 (pulled by 2.12.5) segfaults when the OpenAI SDK's
   # Responses API resource is exercised from a non-main thread, which is the
@@ -138,7 +138,7 @@ dependencies = [
   # wrapper over it). Pure Python, and its pins match Pillow/websockets above,
   # so it rides in the main venv and every install, Desktop bundle included,
   # ships it without a separate tool environment.
-  "browser-harness==0.1.13; python_version >= '3.14'",
+  "browser-harness==0.1.13; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # .gitignore-aware file matching for desktop build stamp.
   "pathspec==1.1.1; python_version >= '3.14'",
   "fastapi>=0.104.0,<1; python_version >= '3.14'",
@@ -148,8 +148,8 @@ dependencies = [
   # we declare the working components inline and gate uvloop behind the
   # [uvloop] optional extra — desktop/server profiles pull it via [all].
   "uvicorn>=0.31.0,<1; python_version >= '3.14'",
-  "httptools>=0.6.3,<0.9; python_version >= '3.14'",
-  "watchfiles>=0.20,<2; python_version >= '3.14'",
+  "httptools>=0.6.3,<0.9; python_version >= '3.14' and platform_system != 'FreeBSD'",
+  "watchfiles>=0.20,<2; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # Streaming multipart uploads for the dashboard file manager (NS-501).
   # FastAPI's UploadFile/Form depend on python-multipart; it is NOT pulled in
   # by fastapi itself, so the dashboard's multipart upload endpoint would 500
@@ -177,7 +177,7 @@ dependencies = [
   # libs required for the codecs we use, so it's safe to ship in the base
   # install rather than gating it behind an extra + a mid-session lazy install
   # (which deadlocked the CLI under prompt_toolkit — see #40490).
-  "Pillow==13.0.0; python_version >= '3.14'",
+  "Pillow==13.0.0; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # HEIF/HEIC/AVIF decode for the vision tools. iPhone photos and screenshots
   # are HEIC (frequently mislabeled .jpg by upload pipelines); Pillow has no
   # built-in HEIF codec, so without this the vision resolver rejects them as
@@ -185,13 +185,13 @@ dependencies = [
   # _normalize_to_supported_image can re-encode HEIF/AVIF to PNG before embed.
   # Ships prebuilt wheels bundling libheif for the common platforms (no system
   # libs needed), so it's safe in the base install alongside Pillow.
-  "pillow-heif>=1.4.0,<2; python_version >= '3.14'",
+  "pillow-heif>=1.4.0,<2; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # SVG rendering for the icon generator (scripts/generate_icons.py). Source
   # builds render icons with the runtime interpreter (`hermes desktop`,
   # `hermes update`), so a source install carries its renderer instead of
   # preparing a separate environment at launch. abi3 wheels for every
   # shipped platform, including Windows ARM64 and Android.
-  "resvg-py==0.5.0; python_version >= '3.14'",
+  "resvg-py==0.5.0; python_version >= '3.14' and platform_system != 'FreeBSD'",
   # Windows log rotation. Stdlib ``RotatingFileHandler.doRollover()`` uses
   # ``os.rename()`` which fails with ``PermissionError [WinError 32]`` on
   # Windows whenever any other process holds an append-mode handle on
@@ -679,7 +679,7 @@ override-dependencies = [
   # because uv.lock records this override (pm/pip_check.py).
   # Remove this line when browser-harness allows Pillow 13. Plugin workspaces
   # inherit [tool.uv], so a plugin requiring pillow<13 also gets 13.0.0.
-  "Pillow==13.0.0",
+  "Pillow==13.0.0; platform_system != 'FreeBSD'",
   # misaki[en] (pulled by [kittentts]) lists spacy-curated-transformers.
   # The newest release that fits spacy 3.8 (2.x needs thinc 9), 0.3.1, caps
   # Python below 3.14, so PM's `uv pip check` rejects the venv. Nothing

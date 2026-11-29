@@ -27,6 +27,7 @@ import ntpath
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 
 from pm import paths
@@ -117,7 +118,9 @@ def bash() -> str | None:
         return on_path
 
     # POSIX fallbacks for minimal-PATH daemon launches / macOS /bin/bash.
+    freebsd_paths = ("/usr/local/bin/bash",) if sys.platform.startswith("freebsd") else ()
     for candidate in (
+        *freebsd_paths,
         "/usr/bin/bash",
         "/bin/bash",
         os.environ.get("SHELL"),

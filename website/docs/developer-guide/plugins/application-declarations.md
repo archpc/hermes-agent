@@ -76,7 +76,7 @@ Each kind's OS, key, presence and locator are one `LOCATION_KINDS` entry in `her
 
 | field | type | rule | maps to `AppDef` |
 |---|---|---|---|
-| `<os>` | `win32` \| `darwin` \| `linux` | at least one; unknown key is an error | `AppDef.os_family` |
+| `<os>` | `win32` \| `darwin` \| `linux` \| `freebsd` | at least one; FreeBSD supports executable presence only; unknown key is an error | `AppDef.os_family` |
 | `presence` | `executable` \| `bundle` | required per OS | `.presence` |
 | `location` | str \| list | required; a path is drive-rooted (`C:\\...`) on Windows, or starts with `~` / `%VAR%` / `$VAR`; UNC paths are rejected so a presence check never touches the network; no `..` segment, `**` or URL scheme; expansion at lookup. A list holds paths and location-kind mappings (above) | `.locations` |
 | `version.kind` | `pe_resource` \| `plist` \| `uninstall_registry` \| `none` | default `none`; `pe_resource`/`uninstall_registry` only under `win32`, `plist` only under `darwin` | `.version_kind` |

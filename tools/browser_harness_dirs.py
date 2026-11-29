@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 # browser_harness/_ipc.py: a shared runtime dir names a daemon socket ``<dir>/bu-<BU_NAME>.sock`` and
-# BU_NAME may be 64 characters, so the dir gets sun_path (macOS 104 bytes, Linux 108, with the NUL)
+# BU_NAME may be 64 characters, so the dir gets sun_path (macOS/FreeBSD 104 bytes, Linux 108, with the NUL)
 # minus 73 (`/bu-` + 64 + `.sock`).
 _MACOS_SOCKET_DIR_BUDGET = 103 - len("/bu-.sock") - 64
 _LINUX_SOCKET_DIR_BUDGET = 107 - len("/bu-.sock") - 64
@@ -45,7 +45,7 @@ def daemon_env(env: dict, identity: tuple[str, ...]) -> dict:
 def socket_dir_budget(platform: str) -> Optional[int]:
     """The runtime-dir byte budget on ``platform`` (a ``sys.platform`` value) where the harness binds
     AF_UNIX sockets, else None."""
-    if platform == "darwin":
+    if platform == "darwin" or platform.startswith("freebsd"):
         return _MACOS_SOCKET_DIR_BUDGET
     if platform.startswith("linux"):
         return _LINUX_SOCKET_DIR_BUDGET
@@ -55,7 +55,7 @@ def socket_dir_budget(platform: str) -> Optional[int]:
 def fits_socket_budget(resolved_dir: str, budget: Optional[int]) -> bool:
     """Whether a 64-character session's socket under ``resolved_dir`` (the absolute, symlink-resolved
     path the harness binds) fits ``budget``; no budget means no sun_path limit."""
-    return budget is None or len(resolved_dir.encode()) <= budget
+    return budget is None or len(os.fsencode(resolved_dir)) <= budget
 
 
 def harness_pid_file(env: dict, suffix: str = ".pid") -> Path:

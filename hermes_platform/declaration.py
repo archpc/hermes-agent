@@ -74,7 +74,7 @@ class Declaration:
         return self.app.for_os(os_family) if self.app else None
 
 
-_APP_OS_FAMILIES = ("win32", "darwin", "linux")
+_APP_OS_FAMILIES = ("win32", "darwin", "linux", "freebsd")
 _APP_PRESENCE = ("executable", "bundle")
 _APP_VERSION_KINDS = {"pe_resource": "win32", "uninstall_registry": "win32", "plist": "darwin", "none": None}
 _APP_LIVENESS_KINDS = ("server_json", "none")
@@ -152,6 +152,8 @@ def _parse_app_os(where: str, name: str, osf: str, raw: Any) -> AppDef:
     presence = raw.get("presence")
     if presence not in _APP_PRESENCE:
         raise DeclarationError(f"{where}: app.{osf}.presence must be one of {_APP_PRESENCE}")
+    if osf == "freebsd" and presence != "executable":
+        raise DeclarationError(f"{where}: app.freebsd.presence must be executable")
     location = raw.get("location")
     if isinstance(location, list):
         if not location:

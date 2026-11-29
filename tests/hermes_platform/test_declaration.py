@@ -52,7 +52,8 @@ def test_app_block_parses_into_one_appdef_per_os():
      "only valid under app.darwin"),
     ({"win32": {"presence": "executable", "location": "C:/x/y.exe", "version": {"kind": "uninstall_registry"}}}, None,
      "display_name_prefix"),
-    ({"freebsd": {"presence": "executable", "location": "/x"}}, None, "unknown OS keys"),
+    ({"plan9": {"presence": "executable", "location": "/x"}}, None, "unknown OS keys"),
+    ({"freebsd": {"presence": "bundle", "location": "/x"}}, None, "must be executable"),
     ({"win32": {"presence": "executable", "location": "C:/x/y.exe"}}, {"min_version": "1.0"},
      "needs requires.app"),
     ({"win32": {"presence": "executable", "location": "C:/x/y.exe"}}, {"app": True, "min_version": "latest"},
@@ -292,11 +293,12 @@ def test_registry_mutations_are_visible_and_notify_once(monkeypatch):
 def test_skill_requires_apps_gate(tmp_path, monkeypatch):
     from agent import skill_utils
     from hermes_platform import declaration
+    from hermes_platform.host.facts import os_family
 
     monkeypatch.setattr(declaration, "_REGISTRY", {})
     decl = parse_declaration(
         "thing-mcp",
-        {sys.platform: {"presence": "executable", "location": str(tmp_path / "thing")}},
+        {os_family(): {"presence": "executable", "location": str(tmp_path / "thing")}},
         {"app": True},
         where=WHERE,
     )
@@ -310,3 +312,17 @@ def test_skill_requires_apps_gate(tmp_path, monkeypatch):
         assert skill_utils.skill_matches_apps({"requires_apps": ["thing-mcp"]}) is True
     finally:
         declaration.clear()
+
+
+@pytest.mark.platforms("freebsd")
+def test_freebsd_executable_declaration_on_native_host(tmp_path):
+    from hermes_platform.host.facts import os_family
+
+    path = tmp_path / "tool"
+    decl = parse_declaration("thing-mcp", {"freebsd": {
+        "presence": "executable", "location": str(path),
+    }}, {"app": True}, where=WHERE)
+    assert os_family() == "freebsd"
+    assert availability(decl).state == "missing_app"
+    path.touch(mode=0o700)
+    assert availability(decl).state == "available"

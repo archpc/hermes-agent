@@ -1,4 +1,5 @@
 """Host-OS gating for ``@pytest.mark.platforms(...)``, applied by the conftest collection hook."""
+import os
 import sys
 
 import pytest
@@ -50,7 +51,8 @@ _PLATFORM_ALIASES = {
     "linux": ("linux",),
     "macos": ("darwin", "macos"),
     "windows": ("win32", "windows"),
-    "posix": ("linux", "darwin"),
+    "freebsd": ("freebsd",),
+    "posix": (),
     "any": (),
 }
 
@@ -68,6 +70,8 @@ def _host_matches_platforms(conditions, arch=None, arch_negate=False):
     Returns ``(ok, skip_reason)``.
     """
     host = sys.platform.lower()
+    if host.startswith("freebsd"):
+        host = "freebsd"
     machine = _platform_machine()
     specs = [str(c).strip().lower() for c in conditions if str(c).strip()]
     if not specs:
@@ -85,7 +89,7 @@ def _host_matches_platforms(conditions, arch=None, arch_negate=False):
         negate = spec.startswith("not ")
         leaf = spec[4:].strip() if negate else spec
         wanted = _PLATFORM_ALIASES[leaf]
-        matched = (not wanted) or host in wanted
+        matched = os.name == "posix" if leaf == "posix" else (not wanted) or host in wanted
         if negate:
             matched = not matched
         if matched:
