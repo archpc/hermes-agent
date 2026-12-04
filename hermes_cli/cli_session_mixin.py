@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import subprocess
 import sys
 
 from agent.i18n import t
@@ -180,6 +181,23 @@ def _save_on_older_gateway(connection, session_id, fmt, filename, redact):
           else t("cli.session.save_failed", error="the gateway returned no file"))
 
 
+def _reveal_saved_file(path: Path) -> bool:
+    """Best-effort reveal of a ``/save`` export in macOS Finder (no-op off macOS or under pytest)."""
+    if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    try:
+        subprocess.Popen(
+            ["open", "-R", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
 def _write_save(session_id, fmt, filename, render):
     """Write a ``/save`` export on this machine: ``filename`` as typed (relative to the cwd), else
     ``sessions/saved/hermes_conversation_<ts>.<fmt>`` under this CLI's home."""
@@ -206,6 +224,7 @@ def _write_save(session_id, fmt, filename, render):
         print(t("cli.session.save_ok", path=path, label=label))
         if session_id:
             print(f"       {t('cli.session.save_resume_hint', session_id=session_id)}")
+        _reveal_saved_file(path)
     except Exception as e:  # health: allow BLE001 -- /save's user boundary (main's, moved here): any render/write failure is printed
         print(t("cli.session.save_failed", error=e))
 

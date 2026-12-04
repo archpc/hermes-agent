@@ -117,3 +117,77 @@ def test_save_conversation_bad_format_shows_usage(hermes_home, capsys):
     assert not saved_dir.exists() or not list(saved_dir.iterdir())
     out = capsys.readouterr().out
     assert "Usage:" in out
+
+
+@pytest.mark.parametrize("fmt", ["json", "md", "html"])
+def test_write_save_triggers_reveal_for_all_formats(hermes_home, tmp_path, monkeypatch, fmt):
+    from hermes_cli import cli_session_mixin as csm
+
+    revealed: list[Path] = []
+    monkeypatch.setattr(csm, "_reveal_saved_file", lambda p: revealed.append(p) or True)
+
+    target = tmp_path / f"export.{fmt}"
+    csm._write_save("sid_1", fmt, str(target), lambda: "content")
+
+    assert target.read_text(encoding="utf-8") == "content"
+    assert revealed == [target]
+
+
+def test_reveal_saved_file_spawns_open_r_on_darwin(tmp_path, monkeypatch):
+    from hermes_cli import cli_session_mixin as csm
+
+    target = tmp_path / "export.md"
+    target.write_text("hi", encoding="utf-8")
+
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_popen(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(csm.sys, "platform", "darwin")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(csm.subprocess, "Popen", fake_popen)
+
+    assert csm._reveal_saved_file(target) is True
+    assert len(calls) == 1
+    assert calls[0][0] == ["open", "-R", str(target)]
+    assert calls[0][1]["start_new_session"] is True
+
+
+def test_reveal_saved_file_skips_off_darwin_and_under_pytest(tmp_path, monkeypatch):
+    from hermes_cli import cli_session_mixin as csm
+
+    target = tmp_path / "export.md"
+    called = False
+
+    def fail_popen(*_a, **_kw):
+        nonlocal called
+        called = True
+        raise AssertionError("Popen must not run")
+
+    monkeypatch.setattr(csm.subprocess, "Popen", fail_popen)
+
+    # Under pytest (PYTEST_CURRENT_TEST is set by pytest)
+    monkeypatch.setattr(csm.sys, "platform", "darwin")
+    assert csm._reveal_saved_file(target) is False
+    assert not called
+
+    # Off macOS even when PYTEST_CURRENT_TEST is unset
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(csm.sys, "platform", "linux")
+    assert csm._reveal_saved_file(target) is False
+    assert not called
+
+
+def test_reveal_saved_file_swallows_oserror(tmp_path, monkeypatch):
+    from hermes_cli import cli_session_mixin as csm
+
+    def boom(*_a, **_kw):
+        raise FileNotFoundError("open missing")
+
+    monkeypatch.setattr(csm.sys, "platform", "darwin")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(csm.subprocess, "Popen", boom)
+
+    assert csm._reveal_saved_file(tmp_path / "export.html") is False

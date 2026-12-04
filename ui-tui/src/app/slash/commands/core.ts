@@ -17,7 +17,7 @@ import { hotkeys } from '../../../content/hotkeys.js'
 import { t } from '../../../i18n/runtime.js'
 import { writeClipboardText } from '../../../lib/clipboard.js'
 import { writeOsc52Clipboard } from '../../../lib/osc52.js'
-import { writeSessionExport } from '../../../lib/sessionExport.js'
+import { revealSavedFile, writeSessionExport } from '../../../lib/sessionExport.js'
 import {
   configureDetectedTerminalKeybindings,
   configureTerminalKeybindings,
@@ -606,7 +606,11 @@ export const coreCommands: SlashCommand[] = [
             }
 
             try {
-              const notice = t('slashCmd.core.save.saved', writeSessionExport(r, filename, cwd))
+              const savedPath = writeSessionExport(r, filename, cwd)
+
+              revealSavedFile(savedPath)
+
+              const notice = t('slashCmd.core.save.saved', savedPath)
 
               if (!ctx.stale()) {
                 ctx.transcript.sys(notice)
@@ -632,6 +636,10 @@ export const coreCommands: SlashCommand[] = [
             const file = r?.file
 
             if (file) {
+              if (!process.env.HERMES_TUI_GATEWAY_URL?.trim()) {
+                revealSavedFile(file)
+              }
+
               ctx.transcript.sys(t('slashCmd.core.save.savedOnHost', file))
             } else {
               ctx.transcript.sys(t('slashCmd.core.save.failed'))
