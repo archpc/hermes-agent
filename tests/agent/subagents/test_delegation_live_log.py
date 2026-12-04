@@ -478,3 +478,60 @@ def test_benign_transcript_content_is_untouched():
     assert "src/parser.py" in body
     assert "def parse(x)" in body
     assert "refactor the parser" in body
+
+
+def test_update_manifest_statuses_waits_for_all_tasks_and_is_thread_safe():
+    """Multi-unit independent_completions must not stamp completed early or drop sibling updates."""
+    deleg_id, _writers, _paths = create_live_transcripts(
+        [{"goal": f"task {i}"} for i in range(6)]
+    )
+    mp = live_transcript_root() / deleg_id / "manifest.json"
+    # First unit finishes task 0 while tasks 1..5 are still running: completed must NOT be stamped
+    update_manifest_statuses(deleg_id, [{"task_index": 0, "status": "completed", "exit_reason": "completed"}])
+    m0 = json.loads(mp.read_text(encoding="utf-8"))
+    assert "completed" not in m0
+    assert m0["tasks"][0]["status"] == "completed"
+    assert m0["tasks"][1]["status"] == "running"
+
+    # Concurrent sibling updates for tasks 1..5 must all survive atomically
+    errors = []
+    def _finish(idx: int):
+        try:
+            update_manifest_statuses(
+                deleg_id,
+                [{"task_index": idx, "status": "failed" if idx == 3 else "completed",
+                  "exit_reason": "error" if idx == 3 else "completed"}],
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_finish, args=(i,)) for i in range(1, 6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    final = json.loads(mp.read_text(encoding="utf-8"))
+    assert "completed" in final
+    statuses = {t["index"]: t["status"] for t in final["tasks"]}
+    assert statuses == {0: "completed", 1: "completed", 2: "completed", 3: "failed", 4: "completed", 5: "completed"}
+    # No leftover .tmp files
+    assert not list(mp.parent.glob("*.tmp"))
+
+
+def test_record_session_ids_in_transcript_and_manifest():
+    deleg_id, writers, _paths = create_live_transcripts([{"goal": "inspect auth"}])
+    writers[0].record_session_id("20261125_193000_abcdef")
+    dll.record_manifest_session_ids(deleg_id, {0: "20261125_193000_abcdef"})
+    manifest = json.loads((live_transcript_root() / deleg_id / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["tasks"][0]["session_id"] == "20261125_193000_abcdef"
+    log_text = writers[0].path.read_text(encoding="utf-8")
+    assert "session  | 20261125_193000_abcdef" in log_text
+
+
+def test_assistant_budget_allows_4000_chars():
+    assert dll._ASSISTANT_MAX >= 4000
+    w = LiveTranscriptWriter("deleg_long_asst", 0, "g")
+    msg = "A" * 2500
+    w.assistant_text(msg)
+    assert msg in w.path.read_text(encoding="utf-8")

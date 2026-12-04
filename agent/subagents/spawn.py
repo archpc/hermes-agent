@@ -723,6 +723,17 @@ def delegate_task(
     )
     if err:
         return tool_error(err)
+    if live_deleg_id:
+        from agent.subagents.live_log import record_manifest_session_ids
+        _child_sids: dict[int, str] = {}
+        for _idx, _t, _child in children:
+            _sid = getattr(_child, "session_id", None)
+            if isinstance(_sid, str) and _sid.strip():
+                _child_sids[_idx] = _sid.strip()
+                _w = live_writers[_idx] if _idx < len(live_writers) else None
+                if _w is not None:
+                    _w.record_session_id(_sid.strip())
+        record_manifest_session_ids(live_deleg_id, _child_sids, home=_live_home)
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,

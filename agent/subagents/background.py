@@ -259,8 +259,18 @@ def recover_abandoned_delegations() -> int:
     if not (recoveries or recovered):
         return 0
     with _DB_LOCK, _ledger() as store:
-        return store.coordination.recover_abandoned_delegations(
+        count = store.coordination.recover_abandoned_delegations(
             recoveries=recoveries, subagent_recoveries=subagent_recoveries(recovered, promised), limits=_limits())
+    if recoveries:
+        from agent.subagents.live_log import update_manifest_statuses
+        for rec in recoveries:
+            base_did = str(rec.delegation_id).split("-", 1)[0]
+            res = rec.result if isinstance(rec.result, dict) else {}
+            task_results = res.get("results") if isinstance(res.get("results"), list) else None
+            if not task_results:
+                task_results = [{"task_index": 0, "status": "unknown", "exit_reason": "abandoned"}]
+            update_manifest_statuses(base_did, task_results)
+    return count
 
 
 def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any]) -> tuple[list[Any], set[str]]:
@@ -1007,6 +1017,14 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         lease.release()
     final = result(snapshot) if callable(result) else result
     _push_completion_event(snapshot, _keep_finished_children(snapshot, final, status), status)
+    if status == "stalled":
+        from agent.subagents.live_log import update_manifest_statuses
+        base_did = str(delegation_id).split("-", 1)[0]
+        idxs = snapshot.get("task_indexes") if isinstance(snapshot.get("task_indexes"), list) else [0]
+        update_manifest_statuses(
+            base_did,
+            [{"task_index": int(i), "status": "stalled", "exit_reason": "stalled"} for i in idxs],
+        )
     with _records_lock:
         if delegation_id in _records:
             _records[delegation_id]["status"] = status

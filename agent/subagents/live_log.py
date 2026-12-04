@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -23,10 +24,13 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 LIVE_RETENTION_DAYS = 7
+_MANIFEST_LOCK = threading.Lock()
+_NON_TERMINAL_TASK_STATUSES = frozenset({"", "running", "stalling", "finalizing", "waiting_to_resume"})
 
 # Per-line truncation budgets (chars): the .log is a compact operational view;
-# the child's SessionDB transcript and summary spill files carry full text.
-_ASSISTANT_MAX = 600
+# the child's SessionDB transcript (pointed to by session_id) and summary spill
+# files carry full text.
+_ASSISTANT_MAX = 4000
 _THINKING_MAX = 300
 _ARGS_MAX = 220
 _RESULT_MAX = 400
@@ -85,7 +89,10 @@ def _joined(*parts: str) -> str:
 
 
 def _dump_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 class LiveTranscriptWriter:
@@ -202,6 +209,12 @@ class LiveTranscriptWriter:
         if handler is not None:
             handler(self, tool_name, preview, args, kwargs)
 
+    def record_session_id(self, session_id: Optional[str]) -> None:
+        """Record the authoritative SessionDB session_id in the transcript stream."""
+        if not session_id or not isinstance(session_id, str) or not session_id.strip():
+            return
+        self.event("session", session_id.strip())
+
     def finalize(self, entry: dict[str, Any]) -> None:
         """Terminal marker with exit-reason detail subagent.complete lacks."""
         exit_reason = entry.get("exit_reason")
@@ -284,6 +297,29 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                 "status": "running"} for i, t in enumerate(task_list)]})
 
 
+def record_manifest_session_ids(
+    delegation_id: Optional[str],
+    session_ids: dict[int, str],
+    home: Optional[Path] = None,
+) -> None:
+    """Best-effort atomic stamp of per-task authoritative SessionDB session_ids."""
+    if not delegation_id or not session_ids:
+        return
+    with _best_effort("manifest session_id update"), _MANIFEST_LOCK:
+        mp = _manifest_path(delegation_id, home)
+        if not mp.is_file():
+            return
+        manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
+        changed = False
+        for task in manifest.get("tasks", []):
+            sid = session_ids.get(task.get("index"))
+            if isinstance(sid, str) and sid.strip() and task.get("session_id") != sid.strip():
+                task["session_id"] = sid.strip()
+                changed = True
+        if changed:
+            _dump_json(mp, manifest)
+
+
 def update_manifest_statuses(delegation_id: Optional[str],
                              results: list[dict[str, Any]],
                              home: Optional[Path] = None, *, completed: bool = True) -> None:
@@ -291,7 +327,7 @@ def update_manifest_statuses(delegation_id: Optional[str],
     before the batch ran, e.g. ones their backend refused, while the rest still run)."""
     if not delegation_id:
         return
-    with _best_effort("manifest update"):
+    with _best_effort("manifest update"), _MANIFEST_LOCK:
         mp = _manifest_path(delegation_id, home)
         manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
         by_index = {r.get("task_index"): r for r in results if isinstance(r, dict)}
@@ -303,10 +339,17 @@ def update_manifest_statuses(delegation_id: Optional[str],
                     task["exit_reason"] = r["exit_reason"]
                 if r.get("model"):
                     task["model"] = r["model"]
+                if isinstance(r.get("session_id"), str) and r["session_id"].strip():
+                    task["session_id"] = r["session_id"].strip()
         # The dispatch-time model is only the delegation.model override (None when children inherit the parent's).
         if not manifest.get("model"):
             manifest["model"] = next((t["model"] for t in manifest.get("tasks", []) if t.get("model")), None)
-        if completed:
+        tasks = manifest.get("tasks", [])
+        all_terminal = bool(tasks) and all(
+            str(t.get("status") or "").strip().lower() not in _NON_TERMINAL_TASK_STATUSES
+            for t in tasks if isinstance(t, dict)
+        )
+        if completed and all_terminal:
             manifest["completed"] = time.strftime(_TIME_FMT)
         _dump_json(mp, manifest)
 

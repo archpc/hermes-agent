@@ -198,6 +198,11 @@ def _start(
         )
         if err:
             return None, err
+        if live_id and isinstance(session_id, str) and session_id.strip():
+            from agent.subagents.live_log import record_manifest_session_ids
+            if writers and writers[0] is not None:
+                writers[0].record_session_id(session_id.strip())
+            record_manifest_session_ids(live_id, {0: session_id.strip()}, home=live_home)
         db.sessions.reopen(session_id)  # its close() ended it; the continued child's close() ends it again
         children[0][2]._delegate_continue_history = history
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
