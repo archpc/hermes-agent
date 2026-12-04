@@ -248,7 +248,8 @@ class HostedRoomService:
             maintain=self._maintain,
             poll_interval_seconds=_HOSTED_ROOM_IDLE_FALLBACK_SECONDS,
             active_poll_interval_seconds=_HOSTED_ROOM_ACTIVE_POLL_SECONDS,
-            turn_timeout_seconds=_hosted_room_turn_timeout_seconds())
+            turn_timeout_seconds=_hosted_room_turn_timeout_seconds(),
+            db_path=self.db_path)
         with _live_services_lock:
             _live_services.add(self)
 

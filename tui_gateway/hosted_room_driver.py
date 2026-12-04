@@ -10,12 +10,14 @@ sessions reuse ``Group: <room_id>`` so a local-to-hosted migration keeps one tra
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ContextManager, Protocol, cast
 
 from gateway import hosted_room_driver as state
@@ -130,7 +132,7 @@ class HostedRoomRuntime:
         indeterminate_defer_seconds: float = 60.0, max_concurrent_rooms: int = 4,
         unavailable_retry_min_seconds: float = 1.0, unavailable_retry_max_seconds: float = 30.0,
         idle_poll_backoff_max_seconds: float = 60.0,
-        process_generation: str | None = None) -> None:
+        process_generation: str | None = None, db_path: Path | str | None = None) -> None:
         positive = dict(
             lease_ttl_seconds=lease_ttl_seconds, poll_interval_seconds=poll_interval_seconds,
             active_poll_interval_seconds=active_poll_interval_seconds,
@@ -167,6 +169,10 @@ class HostedRoomRuntime:
         self._rooms_provider: Callable[[], Iterable[HostedRoomBinding]] = (
             cast(Callable[[], Iterable[HostedRoomBinding]], rooms) if callable(rooms)
             else (lambda bindings=tuple(rooms): bindings))
+        self._initial_rooms_provider = self._rooms_provider
+        self._db_path: Path | None = self._normalize_db_path(db_path)
+        self._idle_db_fp: tuple[Any, ...] | None = None
+        self._woken_explicitly: bool = False
         self._stop, self._wake = threading.Event(), threading.Event()
         self._thread = self._last_error = None
         self._room_threads: dict[str, threading.Thread] = {}
@@ -188,6 +194,8 @@ class HostedRoomRuntime:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._idle_db_fp = None
+            self._woken_explicitly = True
             self._wake.set()
             self._thread = threading.Thread(
                 target=self._worker_loop, name="hosted-room-driver-supervisor", daemon=True)
@@ -215,6 +223,7 @@ class HostedRoomRuntime:
             # Rooms still owning a worker slot are revisited once that thread exits, closing
             # the terminal-publication/route-repair race without busy-looping idle rooms.
             self._rooms_needing_reschedule.update(self._room_threads)
+            self._woken_explicitly = True
         self._wake.set()
 
     def status(self) -> dict[str, Any]:
@@ -628,6 +637,66 @@ class HostedRoomRuntime:
         return False
 
     # ------------------------------------------------------------------ scheduling
+    @staticmethod
+    def _normalize_db_path(db_path: Path | str | None) -> Path | None:
+        if db_path is None:
+            return None
+        raw = str(db_path).strip()
+        if not raw or raw == ":memory:" or raw.startswith("file:"):
+            return None
+        return Path(raw)
+
+    @staticmethod
+    def _stat_fingerprint(path: Path) -> tuple[Any, ...] | None:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return ("absent",)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _db_fingerprint(self) -> tuple[Any, ...] | None:
+        if self._db_path is None:
+            return None
+        db_fp = self._stat_fingerprint(self._db_path)
+        wal_fp = self._stat_fingerprint(Path(f"{self._db_path}-wal"))
+        if db_fp is None or wal_fp is None:
+            return None
+        return (db_fp, wal_fp)
+
+    def _prune_absent_rooms(self, live_room_ids: set[str], active_rooms: set[str]) -> None:
+        """Drop cached state for rooms no longer returned by ``_rooms_provider`` (e.g. disbanded)."""
+        keep = live_room_ids | active_rooms
+        with self._status_lock:
+            for room_id in tuple(self._leases):
+                if room_id not in keep:
+                    self._leases.pop(room_id, None)
+            self._recovered_leases = {k for k in self._recovered_leases if k[0] in keep}
+            self._rooms_needing_reschedule.intersection_update(keep)
+        for room_id in tuple(self._ambiguous_rooms):
+            if room_id not in keep:
+                self._ambiguous_rooms.pop(room_id, None)
+        for key in tuple(self._unavailable_route_retries):
+            if key[0] not in keep:
+                self._unavailable_route_retries.pop(key, None)
+
+    def _can_skip_idle_cycle(self) -> bool:
+        if self._db_path is None or self._rooms_provider is not self._initial_rooms_provider:
+            return False
+        if self._cycles == 0 or self._idle_db_fp is None:
+            return False
+        with self._status_lock:
+            if self._woken_explicitly:
+                self._woken_explicitly = False
+                return False
+            if self._room_threads or self._rooms_needing_reschedule or self._leases:
+                return False
+        if self._ambiguous_rooms or self._unavailable_route_retries:
+            return False
+        current_fp = self._db_fingerprint()
+        return current_fp is not None and current_fp == self._idle_db_fp
+
     def _worker_loop(self) -> None:
         try:
             delay = self.poll_interval_seconds
@@ -635,10 +704,29 @@ class HostedRoomRuntime:
                 # Clear before work so a write racing the cycle forces a follow-up pass.
                 self._wake.clear()
                 self._idle_tick = False
-                try:
-                    self._run_cycle()
-                except Exception as exc:  # keep independent rooms serviceable
-                    self._record_error(f"worker cycle failed: {exc}")
+                skip_cycle = self._can_skip_idle_cycle()
+                if skip_cycle:
+                    self._idle_tick = True
+                else:
+                    with self._status_lock:
+                        self._woken_explicitly = False
+                    pre_fp = self._db_fingerprint()
+                    cycle_idle = False
+                    try:
+                        cycle_idle = bool(self._run_cycle())
+                    except Exception as exc:  # keep independent rooms serviceable
+                        self._record_error(f"worker cycle failed: {exc}")
+                    else:
+                        if cycle_idle and pre_fp is not None and not (
+                            self._ambiguous_rooms or self._unavailable_route_retries
+                        ):
+                            with self._status_lock:
+                                idle_state = not (
+                                    self._room_threads or self._rooms_needing_reschedule or self._leases
+                                )
+                            self._idle_db_fp = pre_fp if idle_state else None
+                        else:
+                            self._idle_db_fp = None
                 if self.maintain is not None:
                     try:
                         if self.maintain():  # work still owed on the base cadence: not an idle pass
@@ -667,31 +755,32 @@ class HostedRoomRuntime:
                     room_thread.join(self.active_poll_interval_seconds)
             self._release_idle_leases()
 
-    def _run_cycle(self) -> None:
+    def _run_cycle(self) -> bool:
         with self._status_lock:
             supervisor = self._thread
         if threading.current_thread() is not supervisor:
             for binding in tuple(self._rooms_provider()):
                 if self._stop.is_set():
-                    return
+                    return False
                 self._run_room_once(binding)
-            return
+            return False
         with self._status_lock:
             self._room_threads = {
                 room_id: t for room_id, t in self._room_threads.items() if t.is_alive()}
             available = self.max_concurrent_rooms - len(self._room_threads)
             active_rooms = set(self._room_threads)
         if available <= 0:
-            return
+            return False
         bindings = tuple(self._rooms_provider())
+        self._prune_absent_rooms({b.room_id for b in bindings}, active_rooms)
         if not bindings:
             self._idle_tick = True
-            return
+            return not active_rooms
         start = self._room_schedule_cursor % len(bindings)
         self._room_schedule_cursor = (start + 1) % len(bindings)
         for binding in bindings[start:] + bindings[:start]:
             if self._stop.is_set() or available <= 0:
-                return
+                return False
             if binding.room_id in active_rooms:
                 continue
             room_thread = threading.Thread(
@@ -702,6 +791,7 @@ class HostedRoomRuntime:
             active_rooms.add(binding.room_id)
             available -= 1
             room_thread.start()
+        return False
 
     def _run_room_once(self, binding: HostedRoomBinding) -> None:
         try:
@@ -824,8 +914,10 @@ class HostedRoomRuntime:
 
     def _release_idle_leases(self) -> None:
         for room_id, lease in tuple(self._leases.items()):
-            with suppress(DriverStateError):
-                state.release_lease(self.store, lease, placement=self.placement, clock=self.clock)
+            try:
+                with suppress(DriverStateError):
+                    state.release_lease(self.store, lease, placement=self.placement, clock=self.clock)
+            finally:
                 self._drop_lease(room_id)
 
     # ------------------------------------------------------------------ attempt execution

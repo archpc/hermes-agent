@@ -1250,6 +1250,8 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
     ping_interval, ping_timeout = (None, None) if _is_loopback else (
         _ws_ping_setting("ws_ping_interval"), _ws_ping_setting("ws_ping_timeout"))
     from hermes_cli.web_server_idle_exit import wrap_asgi_with_ws_tracking
+    from hermes_cli.web_server_uvicorn import (
+        EventDrivenUvicornServer, wrap_asgi_with_date_header)
 
     if ssh_isolated:
         from hermes_cli.web_server_idle_exit import (
@@ -1263,10 +1265,14 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
     _activity_gate = getattr(app.state, "dashboard_activity_gate", None)
     if _activity_gate is not None:
         served_app = wrap_asgi_with_ws_tracking(served_app, _activity_gate)
+    served_app = wrap_asgi_with_date_header(served_app)
 
     _uvicorn_console_logging()  # log_config=None: uvicorn's dictConfig would close every live handler
     config = uvicorn.Config(
         served_app, host=host, port=port, log_level="warning", log_config=None,
+        # Computed per-response by wrap_asgi_with_date_header so EventDrivenUvicornServer
+        # does not need a 10 Hz / 1 Hz timer loop to refresh Date.
+        date_header=False,
         # Off by default so _ws_client_is_allowed sees the real peer, not
         # X-Forwarded-For. Gated mode runs behind a TLS terminator and needs
         # X-Forwarded-Proto for cookie Secure flags.
@@ -1286,7 +1292,7 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         # leaves room for lifespan shutdown + cron_stop before the kill.
         timeout_graceful_shutdown=3,
     )
-    return config, uvicorn.Server(config)
+    return config, EventDrivenUvicornServer(config)
 
 
 def _best_effort(what: str, fn) -> None:
