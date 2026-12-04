@@ -1251,6 +1251,11 @@ class _ChildRun:
         """Close only after the worker exits; continuation stays blocked through the entire tail."""
         child = self.child
         _close_child(child, "Failed to close child agent after delegation")
+        # Clear any unread completions left on completion_queue after account_background_processes
+        # already reported them to the parent, so finished children never strand queue entries.
+        with _quiet("Failed to drain finished child completions: %s"):
+            from terminal_backends.process_registry import process_registry
+            process_registry.drain_owned_completions((self.child_task_id,))
         # The child's execute_code kernels live exactly as long as the child (pinned against the LRU
         # cap while it runs); dispose them here so they never squat the cap after the child is gone.
         with _quiet("Failed to dispose child execute_code kernels: %s"):

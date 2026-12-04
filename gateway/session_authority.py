@@ -1159,6 +1159,11 @@ class SessionAuthority:
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
             first = next((row for row in pending if row['status'] == 'queued'), None)
+            if first is not None:
+                from gateway.session_automation import completion_admission_all_consumed
+                if completion_admission_all_consumed(first):
+                    await self._refuse_head(ref, first['admission_id'], 'completion_consumed')
+                    return False, first
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
@@ -1267,9 +1272,11 @@ class SessionAuthority:
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
                     'admission_id': row['admission_id']}
                 self.executing[ref.session_id] = row['generation']
-                from gateway.session_automation import admission_display
-                live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
-                                          event_type='message.start')
+                from gateway.session_automation import admission_display, prune_consumed_process_completions
+                _skip, _display_row = prune_consumed_process_completions(row)
+                if not _skip:
+                    live.event_stream.publish(ref.session_id, admission_display(_display_row.get('payload') or {}),
+                                              event_type='message.start')
                 self._publish_pending(ref)
         return row
 

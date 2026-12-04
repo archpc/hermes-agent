@@ -2877,6 +2877,7 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
     """Drain gateway-owned watch events without spinning on requeued events.
     Foreign events requeued inside ``while not queue.empty()`` never terminate: detach, then requeue."""
     from terminal_backends.hosted_scope import event_visible
+    from terminal_backends.process_registry import process_registry
     watch_events: list[dict] = []
     requeue: list[dict] = []
     while not completion_queue.empty():
@@ -2885,12 +2886,18 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
         except Exception:
             break
         evt_type = evt.get("type", "completion")
+        owner = str(evt.get("owner_task_id") or evt.get("task_id") or "")
+        is_delegated_completion = evt_type == "completion" and owner.startswith(("sa-", "subagent-"))
         if not event_visible(evt) or evt_type == "async_delegation":
             requeue.append(evt)  # hosted: only its own scope may deliver it; async_delegation: its own watcher does
+        elif is_delegated_completion:
+            # Delegated children have no gateway watcher; their tool loop drains owned completions intra-turn.
+            if not process_registry.is_completion_consumed(str(evt.get("session_id") or "")):
+                requeue.append(evt)
         elif evt_type in {"watch_match", "watch_disabled", "watch_overflow_tripped", "watch_overflow_released",
                           "heartbeat"}:
             watch_events.append(evt)
-        # else: process completion events are handled by the watcher task
+        # else: parent-owned process completion events are handled by their per-process watcher task
     for evt in requeue:
         completion_queue.put(evt)
     return watch_events

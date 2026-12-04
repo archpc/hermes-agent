@@ -243,5 +243,7 @@ def folded_payload(payload: dict) -> dict:
     """*payload* (a decoded copy) of a completion a later batch folds in: it keeps only its own identity, its text
     and earlier identities riding the batch, so no fold stores them twice."""
     payload['text'] = FOLDED_COMPLETION_TEXT
-    automation_descriptor(payload).pop('identities', None)
+    desc = automation_descriptor(payload)
+    desc.pop('identities', None)
+    desc.pop('completion_bodies', None)
     return payload

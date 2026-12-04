@@ -298,6 +298,10 @@ def row_turn_author(policy, row):
 
 async def execute_admission(authority, ref, row):
     busy_turn_started(row['admission_id'])
+    from gateway.session_automation import prune_consumed_process_completions
+    skip_consumed, row = prune_consumed_process_completions(row)
+    if skip_consumed:
+        return ''
     from gateway.session_completion_notes import note_if_unviewed
     noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
     if noted is not None:

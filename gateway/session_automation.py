@@ -189,11 +189,87 @@ def _fold_completion(event, waiting, identity):
         text = text.rstrip().removesuffix(INTERNAL_NOTIFICATION_FOOTER).rstrip()
         folded = _FOLD_HEADER_RE.match(text)
         return text[folded.end():] if folded else text
+
+    existing_bodies = descriptor.get('completion_bodies')
+    if isinstance(existing_bodies, dict):
+        bodies = {str(k): str(v) for k, v in existing_bodies.items()}
+    else:
+        bodies = {waiting['request_id']: body(waiting['payload']['text'])}
+    new_body = body(event.text)
+    bodies[identity] = new_body
     event.text = _mark_internal_notification('\n\n'.join((
-        _FOLD_HEADER.format(count=len(identities)), body(waiting['payload']['text']), body(event.text))))
+        _FOLD_HEADER.format(count=len(identities)), body(waiting['payload']['text']), new_body)))
     event.metadata['automation_identities'] = identities
+    event.metadata['completion_bodies'] = bodies
     if 'display_text' in event.metadata:
         event.metadata['display_text'] = process_completion_display_text([{}] * len(identities))
+
+
+def _completion_identity_pairs(row):
+    """Return ``[(raw_identity, parsed_list), ...]`` when *row* carries only process-completion identities,
+    else ``[]``. Non-completion admissions (human input, async_delegation, watch_match, heartbeat) return []."""
+    descriptor = _descriptor((row or {}).get('payload') or {})
+    if not descriptor:
+        return []
+    raw_ids = descriptor.get('identities') or ([descriptor['identity']] if descriptor.get('identity') else [])
+    if not raw_ids:
+        return []
+    pairs = []
+    for raw in raw_ids:
+        parsed = _identities([raw])
+        if len(parsed) != 1 or parsed[0][0] != 'completion' or len(parsed[0]) < 2:
+            return []
+        pairs.append((raw, parsed[0]))
+    return pairs
+
+
+def completion_admission_all_consumed(row) -> bool:
+    """True when *row* is a pure process-completion admission whose every process was already consumed
+    via wait/wait_any/log/kill/acknowledged poll."""
+    pairs = _completion_identity_pairs(row)
+    if not pairs:
+        return False
+    from terminal_backends.process_registry import process_registry
+    return all(process_registry.is_completion_consumed(str(parsed[1])) for _raw, parsed in pairs)
+
+
+def prune_consumed_process_completions(row) -> tuple[bool, dict]:
+    """Filter already-consumed process completions out of a claimed/queued admission row.
+
+    Returns ``(skip_entirely, effective_row)``:
+    - ``(True, row)`` when every constituent completion was already consumed (no turn/note needed).
+    - ``(False, row)`` unchanged when none were consumed (or *row* is not a process-completion admission).
+    - ``(False, filtered_row)`` when a folded batch has both consumed and unconsumed completions:
+      re-renders ``payload['text']`` and ``display_text`` with only the unconsumed completions.
+    """
+    pairs = _completion_identity_pairs(row)
+    if not pairs:
+        return False, row
+    from terminal_backends.process_registry import process_registry
+    live = [(raw, parsed) for raw, parsed in pairs
+            if not process_registry.is_completion_consumed(str(parsed[1]))]
+    if not live:
+        return True, row
+    if len(live) == len(pairs):
+        return False, row
+    payload = deepcopy(row['payload'])
+    descriptor = _descriptor(payload)
+    bodies = descriptor.get('completion_bodies')
+    if isinstance(bodies, dict):
+        live_bodies = [str(bodies[raw]) for raw, _parsed in live if raw in bodies]
+        if len(live_bodies) == len(live):
+            from gateway.run_notifications import _mark_internal_notification
+            from agent.completion_notices.rendering import process_completion_display_text
+            if len(live_bodies) == 1:
+                payload['text'] = _mark_internal_notification(live_bodies[0])
+            else:
+                payload['text'] = _mark_internal_notification('\n\n'.join((
+                    _FOLD_HEADER.format(count=len(live_bodies)), *live_bodies)))
+            descriptor['identities'] = [raw for raw, _parsed in live]
+            descriptor['completion_bodies'] = {raw: str(bodies[raw]) for raw, _parsed in live}
+            if 'display_text' in descriptor:
+                descriptor['display_text'] = process_completion_display_text([{}] * len(live_bodies))
+    return False, {**row, 'payload': payload}
 
 
 async def prepare_heartbeat(runner, event):
@@ -413,9 +489,10 @@ def automation_display_metadata(metadata):
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
-    'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
-    'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
-    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card'})
+    'completion_bodies', 'turn_author', 'notification_origin', 'original_trigger_message_id',
+    'notification_category', 'display_kind', 'display_text', 'gateway_proven_session_id',
+    'gateway_completion_ids', 'heartbeat_tick', 'completion_wakes_parent', 'completion_resumes_parent',
+    'requester_user_id', 'plugin_card'})
 
 
 def admission_display(payload):
@@ -576,6 +653,9 @@ def snapshot_automation(authority, adapter, event, identity):
     identities = event.metadata.get('automation_identities')
     if identities:
         envelope['automation']['identities'] = sorted(set(identities))
+    bodies = event.metadata.get('completion_bodies')
+    if isinstance(bodies, dict) and bodies:
+        envelope['automation']['completion_bodies'] = {str(k): str(v) for k, v in bodies.items()}
     return {'text': event.text, 'native_text_v1': envelope}, entry
 
 
@@ -672,6 +752,9 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
             raise AuthorityRefusal('invalid_params')
     if event.metadata.get('automation_identities'):
         descriptor['identities'] = sorted(set(event.metadata['automation_identities']))
+    bodies = event.metadata.get('completion_bodies')
+    if isinstance(bodies, dict) and bodies:
+        descriptor['completion_bodies'] = {str(k): str(v) for k, v in bodies.items()}
     if getattr(event, '_heartbeat_session_id', None):
         descriptor['heartbeat'] = event._heartbeat_session_id
     return {'text': event.text, 'local_automation_v1': descriptor}, entry

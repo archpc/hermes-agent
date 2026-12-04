@@ -192,3 +192,204 @@ async def test_a_detached_host_session_keeps_a_bounded_recheck(monkeypatch, tmp_
 
     assert 0.5 < elapsed < 2.5, f"expected one ~1s recheck, took {elapsed:.2f}s"
     assert session._completion_listeners == []
+
+
+def test_gateway_watch_drain_preserves_unconsumed_delegated_child_completions(monkeypatch):
+    """_drain_gateway_watch_events must not discard unconsumed delegated-child completions:
+    children have no gateway watcher and drain their own completions intra-turn."""
+    import queue as queue_mod
+    import terminal_backends.process_registry as pr_module
+    from gateway.run import _drain_gateway_watch_events
+    from terminal_backends.process_registry import ProcessRegistry
+
+    reg = ProcessRegistry()
+    reg._write_checkpoint = lambda *_a, **_k: None
+    monkeypatch.setattr(pr_module, "process_registry", reg)
+
+    consumed_child = _session("proc_child_done")
+    consumed_child.owner_task_id = "sa-0-done"
+    reg._finished[consumed_child.id] = consumed_child
+    reg._completion_consumed.add(consumed_child.id)
+
+    q = queue_mod.Queue()
+    live_child_evt = {"type": "completion", "session_id": "proc_child_live", "owner_task_id": "sa-0-live"}
+    subagent_prefix_evt = {"type": "completion", "session_id": "proc_child_sub", "owner_task_id": "subagent-0-live"}
+    consumed_child_evt = {"type": "completion", "session_id": consumed_child.id, "owner_task_id": "sa-0-done"}
+    parent_evt = {"type": "completion", "session_id": "proc_parent", "owner_task_id": "task-parent"}
+    watch_evt = {"type": "watch_match", "session_id": "proc_parent", "pattern": "READY"}
+
+    for evt in (live_child_evt, subagent_prefix_evt, consumed_child_evt, parent_evt, watch_evt):
+        q.put(evt)
+
+    drained_watches = _drain_gateway_watch_events(q)
+    assert drained_watches == [watch_evt]
+
+    remaining = []
+    while not q.empty():
+        remaining.append(q.get_nowait())
+    assert remaining == [live_child_evt, subagent_prefix_evt]
+
+
+def test_consumed_completion_admission_pruning_and_folding(monkeypatch):
+    """Canonical gateway admissions must skip or prune completions already consumed via wait/wait_any/log."""
+    import json
+    import terminal_backends.process_registry as pr_module
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.session import SessionSource
+    from gateway.run_notifications import _mark_internal_notification
+    from gateway.session_automation import (
+        _fold_completion,
+        completion_admission_all_consumed,
+        prune_consumed_process_completions,
+    )
+    from terminal_backends.process_registry import ProcessRegistry
+
+    reg = ProcessRegistry()
+    reg._write_checkpoint = lambda *_a, **_k: None
+    monkeypatch.setattr(pr_module, "process_registry", reg)
+
+    id_a = json.dumps(["completion", "proc_a", 100.0], separators=(",", ":"))
+    id_b = json.dumps(["completion", "proc_b", 101.0], separators=(",", ":"))
+    id_c = json.dumps(["completion", "proc_c", 102.0], separators=(",", ":"))
+
+    body_a = "[IMPORTANT: Background process proc_a completed normally (exit code 0).\nOutput:\nA_OUT]"
+    body_b = "[IMPORTANT: Background process proc_b completed normally (exit code 0).\nOutput:\nB_OUT]"
+    body_c = "[IMPORTANT: Background process proc_c completed normally (exit code 0).\nOutput:\nC_OUT]"
+
+    waiting_a = {
+        "admission_id": "adm-1",
+        "request_id": id_a,
+        "payload": {
+            "text": _mark_internal_notification(body_a),
+            "local_automation_v1": {
+                "identity": id_a,
+                "owner": "sess-1",
+                "route": "local:sess-1",
+                "target": "sess-1",
+                "display_text": "Background process completed",
+            },
+        },
+    }
+
+    # Single unconsumed -> keep; once consumed -> all_consumed & skip
+    assert not completion_admission_all_consumed(waiting_a)
+    skip, kept = prune_consumed_process_completions(waiting_a)
+    assert skip is False and kept is waiting_a
+
+    # Fold B onto A, then C onto (A, B)
+    source = SessionSource(platform=Platform.LOCAL, chat_id="sess-1", user_id="u1")
+    evt_b = MessageEvent(
+        text=_mark_internal_notification(body_b),
+        source=source,
+        message_type=MessageType.TEXT,
+        internal=True,
+        metadata={"display_text": "Background process completed"},
+    )
+    _fold_completion(evt_b, waiting_a, id_b)
+    waiting_ab = {
+        "admission_id": "adm-2",
+        "request_id": id_b,
+        "payload": {
+            "text": evt_b.text,
+            "local_automation_v1": {
+                "identity": id_b,
+                "identities": evt_b.metadata["automation_identities"],
+                "completion_bodies": evt_b.metadata["completion_bodies"],
+                "owner": "sess-1",
+                "route": "local:sess-1",
+                "target": "sess-1",
+                "display_text": evt_b.metadata["display_text"],
+            },
+        },
+    }
+
+    evt_c = MessageEvent(
+        text=_mark_internal_notification(body_c),
+        source=source,
+        message_type=MessageType.TEXT,
+        internal=True,
+        metadata={"display_text": "Background process completed"},
+    )
+    _fold_completion(evt_c, waiting_ab, id_c)
+    folded_abc = {
+        "admission_id": "adm-3",
+        "request_id": id_c,
+        "payload": {
+            "text": evt_c.text,
+            "local_automation_v1": {
+                "identity": id_c,
+                "identities": evt_c.metadata["automation_identities"],
+                "completion_bodies": evt_c.metadata["completion_bodies"],
+                "owner": "sess-1",
+                "route": "local:sess-1",
+                "target": "sess-1",
+                "display_text": evt_c.metadata["display_text"],
+            },
+        },
+    }
+
+    # Consume A and B (via wait_any), leaving C unconsumed -> mixed batch strips A & B, keeps only C
+    reg._completion_consumed.update({"proc_a", "proc_b"})
+    assert not completion_admission_all_consumed(folded_abc)
+    skip, filtered = prune_consumed_process_completions(folded_abc)
+    assert skip is False
+    assert "C_OUT" in filtered["payload"]["text"]
+    assert "A_OUT" not in filtered["payload"]["text"]
+    assert "B_OUT" not in filtered["payload"]["text"]
+    assert "3 background process results" not in filtered["payload"]["text"]
+    assert filtered["payload"]["local_automation_v1"]["identities"] == [id_c]
+
+    # Now consume C too -> all consumed, skip completely
+    reg._completion_consumed.add("proc_c")
+    assert completion_admission_all_consumed(folded_abc)
+    skip_all, _ = prune_consumed_process_completions(folded_abc)
+    assert skip_all is True
+
+    # Non-completion admission (async_delegation) is never pruned
+    deleg_row = {
+        "admission_id": "adm-4",
+        "request_id": json.dumps(["async_delegation", "deleg_123"], separators=(",", ":")),
+        "payload": {
+            "text": "[ASYNC DELEGATION COMPLETE]",
+            "local_automation_v1": {
+                "identity": json.dumps(["async_delegation", "deleg_123"], separators=(",", ":")),
+            },
+        },
+    }
+    assert not completion_admission_all_consumed(deleg_row)
+    assert prune_consumed_process_completions(deleg_row) == (False, deleg_row)
+
+
+@pytest.mark.asyncio
+async def test_execute_admission_skips_fully_consumed_completion_without_running_turn(monkeypatch):
+    """If a queued completion admission was already consumed via wait/wait_any/log, execute_admission
+    must return immediately without invoking note_if_unviewed or running a duplicate agent turn."""
+    import json
+    import terminal_backends.process_registry as pr_module
+    from gateway.session_ingress import execute_admission
+    from terminal_backends.process_registry import ProcessRegistry
+
+    reg = ProcessRegistry()
+    reg._write_checkpoint = lambda *_a, **_k: None
+    reg._completion_consumed.add("proc_already_read")
+    monkeypatch.setattr(pr_module, "process_registry", reg)
+
+    id_done = json.dumps(["completion", "proc_already_read", 123.0], separators=(",", ":"))
+    row = {
+        "admission_id": "adm-consumed",
+        "request_id": id_done,
+        "payload": {
+            "text": "[IMPORTANT: Background process proc_already_read completed normally (exit code 0).]",
+            "local_automation_v1": {
+                "identity": id_done,
+                "owner": "sess-1",
+                "route": "local:sess-1",
+                "target": "sess-1",
+            },
+        },
+    }
+
+    # Passing None for authority/ref proves execute_admission returns before touching session state or LLM.
+    result = await execute_admission(None, None, row)
+    assert result == ""
