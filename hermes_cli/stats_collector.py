@@ -2027,7 +2027,9 @@ def _tools_section(
 
     measured = len(intervals)
     db_tool_calls = _int_or_zero((session_row or {}).get("tool_call_count"))
-    historical_unmeasured = max(0, db_tool_calls - measured) if measured else max(0, db_tool_calls)
+    # Dedupe against every live record, not only the timed ones: an untimed call is still
+    # present in ``tools`` and is already counted in ``db_tool_calls``.
+    historical_unmeasured = max(0, db_tool_calls - len(tools)) if tools else max(0, db_tool_calls)
     total_calls = len(tools) + historical_unmeasured if tools else historical_unmeasured
     wall = union_duration(intervals) if measured else None
     aggregate = aggregate_duration(intervals) if measured else None

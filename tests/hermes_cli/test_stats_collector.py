@@ -1001,6 +1001,81 @@ def test_tool_wall_vs_aggregate_concurrency(tmp_path):
     assert section["by_tool"][0]["failure_rate"] == pytest.approx(0.5)
 
 
+def _tool_record(index: int, *, timed: bool = True) -> dict:
+    """A live tool record; ``timed=False`` omits the duration the way an untimed call does."""
+    record = {
+        "tool_call_id": f"c{index}",
+        "turn_id": "t1",
+        "tool_name": "shell",
+        "started_at_utc": NOW - 30,
+        "ended_at_utc": NOW - 20,
+        "start_mono": float(index),
+        "end_mono": float(index) + 1.0,
+        "status": "ok",
+        "is_error": False,
+    }
+    if timed:
+        record["duration_s"] = 1.0
+    return record
+
+
+def test_untimed_live_tool_records_are_not_double_counted(tmp_path):
+    # Regression: 86 live records (17 timed, 69 untimed) with db tool_call_count=86 used to
+    # report 155 calls, because only the timed subset was deduped against the DB total.
+    db = make_db(tmp_path, full=False)
+    conn = sqlite3.connect(db)
+    add_session(conn, id="s1", tool_call_count=86)
+    conn.commit()
+    conn.close()
+
+    tools = [_tool_record(i, timed=i < 17) for i in range(86)]
+    section = collect_session_stats(
+        "s1", agent=FakeAgent(snapshot(tools=tools)), db_path=db, now_utc=NOW
+    )["tools"]
+
+    assert section["total_calls"] == 86
+    assert section["measured_calls"] == 17
+    assert section["historical_unmeasured_calls"] == 0
+    assert sum(entry["calls"] for entry in section["by_tool"]) == 86
+
+
+def test_live_tail_shorter_than_db_counts_only_the_remainder_as_historical(tmp_path):
+    # A resumed session (or a pruned live deque) shows a live tail; the calls not in the
+    # live list are historical, and the ones present must not be added twice.
+    db = make_db(tmp_path, full=False)
+    conn = sqlite3.connect(db)
+    add_session(conn, id="s1", tool_call_count=500)
+    conn.commit()
+    conn.close()
+
+    tools = [_tool_record(i) for i in range(100)]
+    section = collect_session_stats(
+        "s1", agent=FakeAgent(snapshot(tools=tools)), db_path=db, now_utc=NOW
+    )["tools"]
+
+    assert section["total_calls"] == 500
+    assert section["measured_calls"] == 100
+    assert section["historical_unmeasured_calls"] == 400
+
+
+def test_all_untimed_live_tool_records_do_not_double_count(tmp_path):
+    # measured == 0 used to take max(0, db) as "historical" and add every live record on top.
+    db = make_db(tmp_path, full=False)
+    conn = sqlite3.connect(db)
+    add_session(conn, id="s1", tool_call_count=12)
+    conn.commit()
+    conn.close()
+
+    tools = [_tool_record(i, timed=False) for i in range(12)]
+    section = collect_session_stats(
+        "s1", agent=FakeAgent(snapshot(tools=tools)), db_path=db, now_utc=NOW
+    )["tools"]
+
+    assert section["total_calls"] == 12
+    assert section["measured_calls"] == 0
+    assert section["historical_unmeasured_calls"] == 0
+
+
 # ---------------------------------------------------------------------------
 # 10. active wall union / idle
 # ---------------------------------------------------------------------------
