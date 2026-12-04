@@ -123,6 +123,36 @@ class AuxiliaryTaskUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class UsageBucket:
+    """Aggregated token and cost accounting for one usage category (direct, auxiliary, or delegated)."""
+
+    tokens: TokenCounts = TokenCounts()
+    api_call_count: int = 0
+    known_cost_usd: float = 0.0
+    has_known_cost: bool = False
+    has_unknown_cost: bool = False
+
+    @property
+    def total_tokens(self) -> int:
+        return (
+            self.tokens.input_tokens
+            + self.tokens.output_tokens
+            + self.tokens.cache_read_tokens
+            + self.tokens.cache_write_tokens
+            + self.tokens.reasoning_tokens
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionUsageReceipt:
+    """Authoritative per-session usage receipt split into direct, auxiliary, and delegated buckets."""
+
+    direct: UsageBucket = UsageBucket()
+    auxiliary: UsageBucket = UsageBucket()
+    delegated: UsageBucket = UsageBucket()
+
+
+@dataclass(frozen=True, slots=True)
 class PromptCacheClockRecord:
     """The session's prompt-cache clock as one read serves it: the stored ``clock`` JSON text (``None`` when none was ever stored), the resume fallback ``last_assistant_at`` and the durable context ``generation`` (see ``UsageRepository.prompt_cache_generation``)."""
 
@@ -177,6 +207,10 @@ class UsageRepository(Protocol):
 
         The chain is the session and its ancestors over ``parent_session_id`` (at most 100, cycle-safe), cut at the explicit branch nearest the session, inclusive. Main-loop rows never count; an empty id reads as empty. The usage queue is not drained first.
         """
+        ...
+
+    def session_usage_receipt(self, session_id: SessionId) -> SessionUsageReceipt:
+        """Authoritative usage receipt for *session_id* from ``session_model_usage`` (direct, auxiliary, and delegated)."""
         ...
 
     def prompt_cache_clock(self, session_id: SessionId) -> Optional[PromptCacheClockRecord]:

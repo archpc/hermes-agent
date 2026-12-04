@@ -5,7 +5,19 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import _insert_session_row, _is_explicit_branch_session, _own_profile_name, _session_lineage_root_to_tip
+from persistence.sqlite._schema_ddl import (
+    _BRANCH_CHILD_SQL,
+    _COMPRESSION_CHILD_SQL,
+    _RESET_CHILD_SQL,
+    _sql_json_extract,
+)
+from persistence.sqlite.conversation._store.compression import get_compression_chain, get_compression_tip
+from persistence.sqlite.conversation._store.sessions import (
+    _insert_session_row,
+    _is_explicit_branch_session,
+    _own_profile_name,
+    _session_lineage_root_to_tip,
+)
 
 
 _TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
@@ -315,3 +327,173 @@ def usage_totals(holder: StoreHolder, *, min_message_count: int = 1, include_arc
              WHERE {' AND '.join(where)}
             """, params)
     return {"tokens": int(row[0] or 0), "cost_usd": float(row[1] or 0.0)}
+
+
+_KNOWN_COST_STATUSES = frozenset(("actual", "estimated", "included", "final"))
+
+
+def _empty_receipt_bucket() -> dict[str, Any]:
+    return {
+        "api_call_count": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "known_cost_usd": 0.0,
+        "has_known_cost": False,
+        "has_unknown_cost": False,
+    }
+
+
+def _collect_delegated_descendants(holder: StoreHolder, own_ids: list[str]) -> list[str]:
+    """Collect delegated child sessions (and their compression/nested descendants) without
+    including branch, reset, or compression continuations of *own_ids*."""
+    df = _sql_json_extract("c.model_config", "$._delegate_from")
+    non_delegate = (
+        f"({_BRANCH_CHILD_SQL.format(a='c')})"
+        f" OR ({_COMPRESSION_CHILD_SQL.format(a='c')})"
+        f" OR ({_RESET_CHILD_SQL.format(a='c')})"
+    )
+    seen: set[str] = set(own_ids)
+    delegated: list[str] = []
+    frontier = list(dict.fromkeys(sid for sid in own_ids if sid))
+    for _ in range(50):
+        if not frontier:
+            break
+        next_children: list[str] = []
+        for i in range(0, len(frontier), 200):
+            chunk = frontier[i : i + 200]
+            ph = ",".join("?" * len(chunk))
+            rows = holder._read_all(
+                f"SELECT c.id FROM sessions c "
+                f"WHERE {df} IN ({ph}) "
+                f"OR (c.parent_session_id IN ({ph}) AND NOT ({non_delegate}))",
+                chunk + chunk,
+            )
+            for r in rows:
+                cid = r["id"]
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    next_children.append(cid)
+        if not next_children:
+            break
+        expanded: list[str] = []
+        for cid in next_children:
+            expanded.append(cid)
+            for seg in get_compression_chain(holder, cid):
+                if seg and seg not in seen:
+                    seen.add(seg)
+                    expanded.append(seg)
+        delegated.extend(expanded)
+        frontier = expanded
+    return delegated
+
+
+def _is_usage_lineage_boundary(holder: StoreHolder, session_id: str) -> bool:
+    """True when *session_id* starts a separate usage boundary: explicit branch
+    (``_branched_from``), ``/reset`` (``_RESET_CHILD_SQL``), or ``_delegate_from``."""
+    if not session_id:
+        return False
+    row = holder._read_one(
+        f"SELECT 1 FROM sessions s WHERE s.id = ? AND ("
+        f"NULLIF({_sql_json_extract('s.model_config', '$._branched_from')}, '') IS NOT NULL"
+        f" OR NULLIF({_sql_json_extract('s.model_config', '$._delegate_from')}, '') IS NOT NULL"
+        f" OR ({_RESET_CHILD_SQL.format(a='s')}))",
+        (session_id,),
+    )
+    return row is not None
+
+
+def session_usage_receipt(holder: StoreHolder, session_id: str) -> dict[str, dict[str, Any]]:
+    """Authoritative usage receipt for *session_id* read solely from ``session_model_usage``
+    to prevent double counting against ``sessions`` aggregates or in-memory child cost rollups.
+
+    Partitions rows into:
+      - ``direct``: ``task == ''`` on *session_id*'s own (post-branch/post-reset/post-delegate) compression lineage.
+      - ``auxiliary``: ``task != ''`` on *session_id*'s own (post-branch/post-reset/post-delegate) compression lineage.
+      - ``delegated``: all rows on delegated child/descendant sessions (excluding branch/reset/compression).
+    """
+    result = {
+        "direct": _empty_receipt_bucket(),
+        "auxiliary": _empty_receipt_bucket(),
+        "delegated": _empty_receipt_bucket(),
+    }
+    if not session_id:
+        return result
+
+    holder.flush_for_read()
+    tip_id = get_compression_tip(holder, session_id) or session_id
+    chain = _session_lineage_root_to_tip(holder, tip_id)
+    for i in range(len(chain) - 1, -1, -1):
+        if _is_usage_lineage_boundary(holder, chain[i]):
+            chain = chain[i:]
+            break
+    own_ids = list(dict.fromkeys(sid for sid in chain if sid))
+    if not own_ids:
+        return result
+
+    own_set = set(own_ids)
+    delegated_ids = _collect_delegated_descendants(holder, own_ids)
+    delegated_set = set(delegated_ids)
+    all_ids = own_ids + delegated_ids
+
+    import sqlite3
+    from sqlite_support import schema_not_built
+
+    rows = []
+    try:
+        for i in range(0, len(all_ids), 400):
+            chunk = all_ids[i : i + 400]
+            ph = ",".join("?" * len(chunk))
+            rows.extend(holder._read_all(
+                f"""SELECT session_id, task, api_call_count,
+                           input_tokens, output_tokens, cache_read_tokens,
+                           cache_write_tokens, reasoning_tokens,
+                           estimated_cost_usd, actual_cost_usd, cost_status
+                      FROM session_model_usage
+                     WHERE session_id IN ({ph})""",
+                chunk,
+            ))
+    except sqlite3.OperationalError as exc:
+        if schema_not_built(exc):
+            return result
+        raise
+
+    for r in rows:
+        sid = r["session_id"]
+        if sid in delegated_set:
+            bucket = result["delegated"]
+        elif sid in own_set:
+            bucket = result["auxiliary"] if (r["task"] or "") else result["direct"]
+        else:
+            continue
+
+        bucket["api_call_count"] += int(r["api_call_count"] or 0)
+        bucket["input_tokens"] += int(r["input_tokens"] or 0)
+        bucket["output_tokens"] += int(r["output_tokens"] or 0)
+        bucket["cache_read_tokens"] += int(r["cache_read_tokens"] or 0)
+        bucket["cache_write_tokens"] += int(r["cache_write_tokens"] or 0)
+        bucket["reasoning_tokens"] += int(r["reasoning_tokens"] or 0)
+
+        actual = r["actual_cost_usd"]
+        est = r["estimated_cost_usd"]
+        status = (r["cost_status"] or "").strip().lower()
+        if actual is not None and float(actual) > 0.0:
+            bucket["known_cost_usd"] += float(actual)
+            bucket["has_known_cost"] = True
+        elif status == "unknown":
+            bucket["has_unknown_cost"] = True
+        elif status in _KNOWN_COST_STATUSES:
+            if est is None:
+                bucket["has_unknown_cost"] = True
+            else:
+                bucket["known_cost_usd"] += float(est)
+                bucket["has_known_cost"] = True
+        elif est is not None and float(est) > 0.0:
+            bucket["known_cost_usd"] += float(est)
+            bucket["has_known_cost"] = True
+        else:
+            bucket["has_unknown_cost"] = True
+
+    return result

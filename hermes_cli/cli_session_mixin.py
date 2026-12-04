@@ -1262,3 +1262,71 @@ class CLISessionMixin:
             print(t("cli.session.exit_label_title", title=session_title))
         print(t("cli.session.exit_label_duration", duration=duration_str))
         print(t("cli.session.exit_label_messages", count=msg_count, user=user_msgs, tool_calls=tool_calls))
+        _print_exit_usage_receipt(self)
+
+
+def _print_exit_usage_receipt(cli_obj) -> None:
+    """Best-effort compact usage/cost receipt from ``session_model_usage``."""
+    with contextlib.suppress(Exception):
+        db = getattr(cli_obj, "_session_db", None)
+        session_id = str(getattr(cli_obj, "session_id", "") or "")
+        if db is None or not session_id:
+            return
+        from persistence.conversation.usage import SessionUsageReceipt, TokenCounts, UsageBucket
+
+        receipt = None
+        if hasattr(db, "get_session_usage_receipt"):
+            receipt = db.get_session_usage_receipt(session_id)
+        elif getattr(db, "persistence", None) is not None and hasattr(db.persistence, "usage"):
+            receipt = db.persistence.usage.session_usage_receipt(session_id)
+        elif hasattr(db, "usage") and hasattr(db.usage, "session_usage_receipt"):
+            receipt = db.usage.session_usage_receipt(session_id)
+        if not isinstance(receipt, SessionUsageReceipt):
+            return
+
+        buckets = (receipt.direct, receipt.auxiliary, receipt.delegated)
+        total = UsageBucket(
+            tokens=TokenCounts(
+                input_tokens=sum(b.tokens.input_tokens for b in buckets),
+                output_tokens=sum(b.tokens.output_tokens for b in buckets),
+                cache_read_tokens=sum(b.tokens.cache_read_tokens for b in buckets),
+                cache_write_tokens=sum(b.tokens.cache_write_tokens for b in buckets),
+                reasoning_tokens=sum(b.tokens.reasoning_tokens for b in buckets),
+            ),
+            api_call_count=sum(b.api_call_count for b in buckets),
+            known_cost_usd=sum(b.known_cost_usd for b in buckets),
+            has_known_cost=any(b.has_known_cost for b in buckets),
+            has_unknown_cost=any(b.has_unknown_cost for b in buckets),
+        )
+        if total.total_tokens <= 0:
+            return
+
+        token_parts = [f"{total.tokens.input_tokens:,} in", f"{total.tokens.output_tokens:,} out"]
+        cache_tokens = total.tokens.cache_read_tokens + total.tokens.cache_write_tokens
+        if cache_tokens > 0:
+            token_parts.append(f"{cache_tokens:,} cache")
+        if total.tokens.reasoning_tokens > 0:
+            token_parts.append(f"{total.tokens.reasoning_tokens:,} reasoning")
+
+        summary = f"{total.total_tokens:,} tokens ({', '.join(token_parts)}) · {_format_usage_cost(total)}"
+        print(t("cli.session.exit_label_usage", summary=summary))
+
+        if receipt.auxiliary.total_tokens > 0 or receipt.delegated.total_tokens > 0:
+            breakdown = []
+            for label, bucket in (
+                ("direct", receipt.direct),
+                ("aux", receipt.auxiliary),
+                ("delegated", receipt.delegated),
+            ):
+                if bucket.total_tokens > 0:
+                    breakdown.append(f"{label} {bucket.total_tokens:,} ({_format_usage_cost(bucket)})")
+            if breakdown:
+                print("                " + " · ".join(breakdown))
+
+
+def _format_usage_cost(bucket) -> str:
+    if bucket.has_known_cost and bucket.has_unknown_cost:
+        return f"${bucket.known_cost_usd:.4f} + unpriced"
+    if bucket.has_known_cost:
+        return f"${bucket.known_cost_usd:.4f}"
+    return "cost unknown"

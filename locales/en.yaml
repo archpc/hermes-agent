@@ -2700,6 +2700,7 @@ cli:
     exit_label_title: "Title:          {title}"
     exit_label_duration: "Duration:       {duration}"
     exit_label_messages: "Messages:       {count} ({user} user, {tool_calls} tool calls)"
+    exit_label_usage: "Usage:          {summary}"
   status_bar:
     vim_insert: "INSERT"
     vim_replace: "REPLACE"
