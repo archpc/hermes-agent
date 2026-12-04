@@ -137,7 +137,24 @@ def _append_session_messages(lines: list[str], session: dict[str, Any], *, headi
             ]
         else:
             label = {"user": "User", "assistant": "Assistant"}.get(role, role.title())
-            lines += [f"{marker} {label}{suffix}", "", text, ""]
+            lines += [f"{marker} {label}{suffix}", ""]
+            if text:
+                lines += [text, ""]
+            # The call is content in its own right: without it the transcript shows a tool result
+            # nobody can attribute to a command.
+            if calls := _tool_calls_block(message):
+                lines += ["**Tool calls**", "", _fenced_text(calls, language="json"), ""]
+
+
+def _tool_calls_block(message: dict[str, Any]) -> str:
+    """One JSON line per entry for the message's ``tool_calls``; "" when it has none."""
+    calls = message.get("tool_calls")
+    if isinstance(calls, str):
+        return calls.strip()
+    if not isinstance(calls, list) or not calls:
+        return ""
+    return "\n".join(json.dumps(call, ensure_ascii=False) if isinstance(call, (dict, list)) else str(call)
+                     for call in calls)
 
 
 def _messages(session: dict[str, Any]) -> list[dict[str, Any]]:
