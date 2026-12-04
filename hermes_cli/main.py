@@ -322,6 +322,7 @@ from hermes_cli.subcommands.journey import build_journey_parser
 from hermes_cli.subcommands.computer_use import build_computer_use_parser
 from hermes_cli.subcommands.sessions import build_sessions_parser, cmd_sessions_lazy
 from hermes_cli.subcommands.completion import build_completion_parser
+from hermes_cli.subcommands.ps import build_ps_parsers
 
 
 def _require_tty(command_name: str) -> None:
@@ -2225,6 +2226,7 @@ def _coalesce_session_name_args(argv: list) -> list:
         "sessions", "insights", "update", "uninstall", "profile", "dashboard", "serve", "webapp",
         "desktop", "gui", "claw", "plugins", "security", "acp", "webhook", "peer",
         "memory", "dump", "debug", "backup", "import", "completion", "logs", "usage",
+        "ps", "inspect", "stop", "restart", "reap",
     }
     _SESSION_FLAGS = {"-c", "--continue", "-r", "--resume"}
     if _SESSION_FLAGS.intersection(argv):  # the active memory provider registers ``hermes <name>``
@@ -2530,6 +2532,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "webhook", "whatsapp", "whatsapp-cloud", "worktree", "chat", "secrets", "security",
         "browser",
         "verify",
+        "ps", "inspect", "stop", "restart", "reap",
         # Plugin commands missing from top-level --help is an accepted trade-off.
         "help",
     }
@@ -3153,6 +3156,7 @@ def _build_cli_parser():
     build_gui_parser(subparsers, cmd_gui=cmd_gui)
     build_logs_parser(subparsers, cmd_logs=cmd_logs)
     build_prompt_size_parser(subparsers, cmd_prompt_size=cmd_prompt_size)
+    build_ps_parsers(subparsers)
     return parser, subparsers
 
 

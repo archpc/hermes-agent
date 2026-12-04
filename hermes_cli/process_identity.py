@@ -25,7 +25,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterator, Optional, Sequence
 
@@ -259,6 +259,23 @@ class LedgerEntry:
     boot_start: Optional[float] = None
     spawner_boot: Optional[float] = None
     boot_id: Optional[str] = None
+    # Unified process management metadata (backward-compatible: older ledger files predate these;
+    # readers must use .get()).
+    subsystem: str = ""
+    lifecycle_policy: str = ""
+    ownership_mode: str = ""
+    session_id: str = ""
+    worker_id: str = ""
+    resolved_release: str = ""
+    pgid: Optional[int] = None
+    pgid_leader_birth: Optional[float] = None
+    health: str = ""
+    failure_reason: str = ""
+    restart_history: list = field(default_factory=list)
+    circuit_state: str = "closed"
+    restart_budget_remaining: Optional[int] = None
+    outcome_uncertain: bool = False
+    objective_status: str = ""
 
 
 def _ledger_path() -> Path:
@@ -349,6 +366,52 @@ def _pid_alive_matches(
         return None
 
 
+def _apply_ledger_detail(entry: LedgerEntry, detail: Optional[dict]) -> None:
+    """Apply optional structured metadata from *detail* onto *entry*. Best-effort."""
+    if not detail or not isinstance(detail, dict):
+        return
+    try:
+        if "host" in detail and detail["host"] is not None:
+            entry.host = str(detail["host"])
+        if "port" in detail:
+            entry.port = int(detail["port"]) if detail["port"] is not None else None
+        if "profile" in detail and detail["profile"] is not None:
+            entry.profile = str(detail["profile"])
+        if "hermes_home" in detail and detail["hermes_home"] is not None:
+            entry.hermes_home = str(detail["hermes_home"])
+        if "isolated" in detail:
+            entry.isolated = bool(detail["isolated"])
+        for str_key in (
+            "subsystem", "lifecycle_policy", "ownership_mode", "session_id",
+            "worker_id", "health", "failure_reason", "circuit_state", "objective_status",
+        ):
+            if str_key in detail and detail[str_key] is not None:
+                setattr(entry, str_key, str(detail[str_key]))
+        if detail.get("resolved_release"):
+            raw_rel = str(detail["resolved_release"])
+            try:
+                entry.resolved_release = os.path.realpath(raw_rel)
+            except OSError:
+                entry.resolved_release = raw_rel
+        if "pgid" in detail:
+            entry.pgid = int(detail["pgid"]) if detail["pgid"] is not None else None
+        if "pgid_leader_birth" in detail:
+            entry.pgid_leader_birth = (
+                float(detail["pgid_leader_birth"]) if detail["pgid_leader_birth"] is not None else None
+            )
+        if "restart_history" in detail and isinstance(detail["restart_history"], list):
+            entry.restart_history = list(detail["restart_history"])
+        if "restart_budget_remaining" in detail:
+            entry.restart_budget_remaining = (
+                int(detail["restart_budget_remaining"])
+                if detail["restart_budget_remaining"] is not None else None
+            )
+        if "outcome_uncertain" in detail:
+            entry.outcome_uncertain = bool(detail["outcome_uncertain"])
+    except (TypeError, ValueError):
+        pass
+
+
 def register_self(purpose: str, *, project_root: Optional[Path] = None, detail: Optional[dict] = None) -> bool:
     """Record this process in the machine spawn ledger. Best-effort.
 
@@ -364,14 +427,11 @@ def register_self(purpose: str, *, project_root: Optional[Path] = None, detail: 
     entry = _new_entry(os.getpid(), _process_create_time(), purpose, project_root, spawner_pid, spawner_create)
     entry.spawner_boot = _verified_boot_start(spawner_pid, spawner_create)
     entry.hermes_home = hermes_home_key()
-    if detail:
-        try:
-            entry.host = str(detail.get("host") or "")
-            entry.port = int(detail["port"]) if detail.get("port") is not None else None
-            entry.profile = str(detail.get("profile") or "")
-            entry.isolated = bool(detail.get("isolated"))
-        except (TypeError, ValueError):
-            pass
+    if os.name == "posix":
+        with suppress(OSError):
+            entry.pgid = os.getpgid(0)
+            entry.pgid_leader_birth = _process_create_time(entry.pgid)
+    _apply_ledger_detail(entry, detail)
     try:
         import sys as _sys
 
@@ -511,7 +571,9 @@ def _append_entry(entry: LedgerEntry) -> bool:
             return False
 
 
-def register_child(pid: int, purpose: str, *, project_root: Optional[Path] = None) -> bool:
+def register_child(
+    pid: int, purpose: str, *, project_root: Optional[Path] = None, detail: Optional[dict] = None,
+) -> bool:
     """Record a CHILD process this process just spawned. Best-effort.
 
     Mirror of :func:`register_self` for children that cannot register themselves (stdio MCP
@@ -529,12 +591,67 @@ def register_child(pid: int, purpose: str, *, project_root: Optional[Path] = Non
     entry = _new_entry(pid, child_create, purpose, project_root, os.getpid(), _process_create_time())
     entry.spawner_boot = _verified_boot_start(os.getpid(), entry.spawner_create)
     try:
+        from hermes_constants import hermes_home_key
+        entry.hermes_home = hermes_home_key()
+    except Exception:
+        pass
+    if os.name == "posix":
+        with suppress(OSError):
+            pgid = os.getpgid(pid)
+            entry.pgid = pgid
+            entry.pgid_leader_birth = child_create if pgid == pid else _process_create_time(pgid)
+    try:
         import psutil
 
         entry.argv = " ".join(psutil.Process(pid).cmdline()[:10])
     except Exception:
         pass
+    _apply_ledger_detail(entry, detail)
     return _append_entry(entry)
+
+
+def update_ledger_entry(
+    pid: int, create_time: Optional[float], updates: dict, *, project_root: Optional[Path] = None,
+    ledger_path: Optional[Path] = None,
+) -> bool:
+    """Update fields on an existing live ledger entry matching ``(pid, create_time)``."""
+    from hermes_cli.active_sessions import _FileLock
+
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(updates, dict) or not updates:
+        return False
+    path = Path(ledger_path) if ledger_path is not None else _ledger_path()
+    with _LEDGER_LOCK, ExitStack() as held:
+        try:
+            held.enter_context(_FileLock(path.with_name(path.name + ".lock"), timeout=_LEDGER_LOCK_TIMEOUT_S))
+        except (RuntimeError, OSError):
+            pass
+        entries = _read_ledger_or_quarantine(path) or []
+        updated = False
+        for e in entries:
+            if e.get("pid") != pid:
+                continue
+            ct = e.get("create_time")
+            if create_time is not None and ct is not None and abs(float(ct) - float(create_time)) >= 2.0:
+                continue
+            for k, v in updates.items():
+                if k == "resolved_release" and v:
+                    try:
+                        v = os.path.realpath(str(v))
+                    except OSError:
+                        v = str(v)
+                e[k] = v
+            updated = True
+            break
+        if not updated:
+            return False
+        try:
+            from hermes_constants import mkdir_under_hermes_home
+            mkdir_under_hermes_home(path.parent)
+            atomic_json_write(path, entries, mode=0o600, ensure_ascii=True)
+            return True
+        except OSError:
+            logger.debug("spawn ledger update failed", exc_info=True)
+            return False
 
 
 def ledger_entries(
@@ -552,7 +669,7 @@ def ledger_entries(
     """
     want_install = install_id(project_root)
     with _LEDGER_LOCK:
-        entries = _read_ledger_or_quarantine(_ledger_path())
+        entries = _read_ledger(_ledger_path())
     if entries is None:
         return []
     return [

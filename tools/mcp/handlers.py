@@ -385,13 +385,43 @@ def _result_is_error(result) -> bool:
         return False
 
 
-def _record_call_outcome(server_name: str, result) -> Any:
+def _record_call_outcome(server_name: str, result, *, call_may_have_side_effects: bool = False) -> Any:
     """Breaker bookkeeping: an error payload from the tool itself still counts as a strike (#10447),
-    flagged as an application error so the open-breaker message stays truthful."""
+    flagged as an application error so the open-breaker message stays truthful. Also detects
+    latched fatal initialization errors (e.g. ``SERVER_START_FAILED``) returned as ``isError``
+    payloads by a live stdio child and triggers controlled recovery."""
     if isinstance(result, _RefusedRetry):
         return result
     if _result_is_error(result):
         _core._bump_server_error(server_name, application=True)
+        from tools.mcp.health import is_fatal_init_error
+        srv = _lookup_reconnectable_server(server_name)
+        release_missing = bool(
+            srv is not None
+            and callable(getattr(srv, "_stdio_release_dir_missing", None))
+            and srv._stdio_release_dir_missing()
+        )
+        if is_fatal_init_error(result) or release_missing:
+            reason = "resolved_release directory missing on disk" if release_missing else str(result)[:200]
+            if srv is not None:
+                if callable(getattr(srv, "mark_failed_init", None)):
+                    srv.mark_failed_init(reason, outcome_uncertain=call_may_have_side_effects)
+                if callable(getattr(srv, "terminate_wedged_stdio_children", None)):
+                    srv.terminate_wedged_stdio_children()
+                circuit_open = getattr(srv, "_circuit_state", "closed") == "open"
+                budget = getattr(srv, "_restart_budget_remaining", None)
+                budget_exhausted = budget is not None and budget <= 0
+                if not circuit_open and not budget_exhausted:
+                    reconnect_ev = getattr(srv, "_reconnect_event", None)
+                    if reconnect_ev is not None:
+                        if _mcp_loop_running():
+                            _loop._signal_reconnect(srv)
+                        else:
+                            reconnect_ev.set()
+            return tool_error(
+                _STDIO_FATAL_INIT_MSG.format(s=server_name, reason=reason),
+                outcome_uncertain=call_may_have_side_effects,
+            )
     else:
         _core._reset_server_error(server_name)
     return result
@@ -594,6 +624,51 @@ def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry
             f"{type(retry_exc).__name__}: {_exc_str(retry_exc)}"))
 
 
+_STDIO_FATAL_INIT_MSG = (
+    "MCP server '{s}' hit a fatal initialization failure ({reason}). "
+    "The wedged subprocess was stopped for controlled recovery; do NOT auto-replay this operation."
+)
+
+
+def _handle_fatal_init_failure(server_name: str, exc: Exception, retry_call, op_description: str,
+                               *, call_may_have_side_effects: bool = True):
+    """Detect fatal MCP initialization failures on a live stdio child, mark ``failed_init``,
+    terminate the wedged child safely (birth-verified), preserve ``outcome_uncertain`` (never
+    auto-replay), and trigger ``_reconnect_event.set()`` when circuit/budget allows."""
+    from tools.mcp.health import is_fatal_init_error
+
+    srv = _lookup_reconnectable_server(server_name)
+    release_missing = bool(
+        srv is not None
+        and callable(getattr(srv, "_stdio_release_dir_missing", None))
+        and srv._stdio_release_dir_missing()
+    )
+    if not is_fatal_init_error(exc) and not release_missing:
+        return None
+    reason = "resolved_release directory missing on disk" if release_missing else str(exc)
+    in_flight = bool(getattr(exc, "in_flight", call_may_have_side_effects))
+    if srv is not None:
+        if callable(getattr(srv, "mark_failed_init", None)):
+            srv.mark_failed_init(reason, outcome_uncertain=in_flight)
+        if callable(getattr(srv, "terminate_wedged_stdio_children", None)):
+            srv.terminate_wedged_stdio_children()
+        circuit_open = getattr(srv, "_circuit_state", "closed") == "open"
+        budget = getattr(srv, "_restart_budget_remaining", None)
+        budget_exhausted = budget is not None and budget <= 0
+        if not circuit_open and not budget_exhausted:
+            reconnect_ev = getattr(srv, "_reconnect_event", None)
+            if reconnect_ev is not None:
+                if _mcp_loop_running():
+                    _loop._signal_reconnect(srv)
+                else:
+                    reconnect_ev.set()
+    return _strike(
+        server_name,
+        _STDIO_FATAL_INIT_MSG.format(s=server_name, reason=reason[:200]),
+        outcome_uncertain=in_flight,
+    )
+
+
 def _close_unscheduled(made: list) -> None:
     """Close the attempt coroutine a guard created but never ran: the loop closed the guard
     before its first step (scheduling failed, cancelled first), so nothing else touches it."""
@@ -669,7 +744,15 @@ def _dispatch(server_name: str, server: Any, op: str, call, tool_timeout: float,
 
     try:
         result = call_once()
-        return _record_call_outcome(server_name, result) if record_outcome else result
+        if record_outcome:
+            return _record_call_outcome(
+                server_name, result,
+                call_may_have_side_effects=any(
+                    getattr(r, "keywords", {}).get("call_may_have_side_effects", False)
+                    for r in (recoverers or ())
+                ),
+            )
+        return result
     except InterruptedError:
         return tool_error("MCP call interrupted: user sent a new message")
     except Exception as exc:
@@ -1054,11 +1137,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             return _tracked_call(cleared_as_read_only and not _trust_granted(server_name, tool_name))
 
         session_expired = partial(_handle_session_expired_and_retry, call_may_have_side_effects=not read_only)
+        fatal_init = partial(_handle_fatal_init_failure, call_may_have_side_effects=not read_only)
         auth = partial(_handle_auth_error_and_retry,
                        swallowed_401=partial(_claim_tool_call_401, statuses))
         text = _dispatch(
             server_name, server, op, _attempt, tool_timeout,
-            (_handle_stdio_child_exited_and_retry, auth, session_expired),
+            (fatal_init, _handle_stdio_child_exited_and_retry, auth, session_expired),
             _on_failure, record_outcome=True)
         if isinstance(text, _RefusedRetry) and all(_never_reached_server(exc) for exc in failures):
             for charge in booked:  # refused, and no earlier attempt reached the server: nothing ran

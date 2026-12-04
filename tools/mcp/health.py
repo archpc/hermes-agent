@@ -5,9 +5,10 @@ child liveness and stdio idle/lifetime recycling."""
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Iterable, Optional
-from tools.mcp.errors import _is_method_not_found_error
+from tools.mcp.errors import _is_method_not_found_error, _unwrap_exception_group
 from tools.mcp.schema import mcp_prefixed_tool_name
 from tools.mcp.common import _core
 from tools.mcp import registration as _registration
@@ -15,6 +16,25 @@ from tools.mcp import registration as _registration
 logger = logging.getLogger("tools.mcp.client")
 
 _KEEPALIVE_RPC_TIMEOUT = 30.0
+_FATAL_INIT_MARKERS = (
+    "do not repeat this startup",
+    "could not start",
+    "failed to start",
+    "fatal initialization",
+    "initialization failed",
+)
+
+
+def is_fatal_init_error(exc_or_text) -> bool:
+    """True when *exc_or_text* indicates a fatal MCP initialization failure on a live child."""
+    if exc_or_text is None:
+        return False
+    if isinstance(exc_or_text, BaseException):
+        root = _unwrap_exception_group(exc_or_text)
+        text = f"{exc_or_text} {root}".lower()
+    else:
+        text = str(exc_or_text).lower()
+    return any(marker in text for marker in _FATAL_INIT_MARKERS)
 
 
 class MCPServerHealthMixin:
@@ -219,6 +239,9 @@ class MCPServerHealthMixin:
                            "parking (state: parked → connected)", self.name)
         # A proven fresh transport clears the one-time permanent-failure grace and any race bookkeeping.
         self._permanent_grace_used = self._teardown_race = False
+        self._health = "healthy"
+        self._failed_init_reason = None
+        self._circuit_state = "closed"
 
     def mark_suspect(self, reason: str) -> None:
         """Latch a suspicion (no I/O) and log it once (#81051/#77765/#84132)."""
@@ -250,6 +273,71 @@ class MCPServerHealthMixin:
             return not any(psutil.pid_exists(pid) for pid in pids)  # Windows-safe, no signal noise
         except Exception:  # missing psutil or failed probe → unknown → don't fail fast
             return False
+
+    def _stdio_release_dir_missing(self) -> bool:
+        """True when a stdio child's ``resolved_release`` path/directory no longer exists on disk."""
+        if self._is_http():
+            return False
+        release = getattr(self, "_stdio_resolved_release", "") or ""
+        if not release or not os.path.isabs(release):
+            return False
+        parent = os.path.dirname(release)
+        return (not os.path.exists(release)) or (bool(parent) and not os.path.isdir(parent))
+
+    def mark_failed_init(self, reason: str, *, outcome_uncertain: bool = False) -> None:
+        """Mark this server ``failed_init`` and persist state to its ledger entries."""
+        self._failed_init_reason = reason
+        self._health = "failed_init"
+        if outcome_uncertain:
+            self._outcome_uncertain = True
+        pids = getattr(self, "_stdio_child_pids", None) or ()
+        if not pids:
+            return
+        try:
+            from hermes_cli.process_identity import ledger_entries, update_ledger_entry
+            by_pid = {e.get("pid"): e for e in ledger_entries() if isinstance(e.get("pid"), int)}
+            updates: dict = {"health": "failed_init", "failure_reason": str(reason)[:500]}
+            if outcome_uncertain:
+                updates["outcome_uncertain"] = True
+            for pid in pids:
+                entry = by_pid.get(int(pid))
+                ct = entry.get("create_time") if entry else None
+                if ct is None:
+                    continue
+                update_ledger_entry(int(pid), ct, updates)
+        except Exception:
+            logger.debug("MCP server '%s': failed_init ledger update failed", self.name, exc_info=True)
+
+    def terminate_wedged_stdio_children(self, *, timeout: float = 2.0) -> list[int]:
+        """Birth-verified termination of wedged stdio child processes."""
+        pids = list(getattr(self, "_stdio_child_pids", None) or ())
+        if not pids or self._is_http():
+            return []
+        terminated: list[int] = []
+        try:
+            from hermes_cli.process_identity import _terminate_then_kill, ledger_entries
+            from tools.mcp.lifecycle import _stdio_starttimes
+            by_pid = {e.get("pid"): e for e in ledger_entries() if isinstance(e.get("pid"), int)}
+        except Exception:
+            return terminated
+        for pid in pids:
+            entry = by_pid.get(pid)
+            create_time = entry.get("create_time") if entry else None
+            boot = entry.get("boot_start") if entry else None
+            if create_time is None and pid in _stdio_starttimes:
+                # Verify against recorded start time ticks before terminating
+                try:
+                    from gateway.status import get_process_start_time
+                    cur = get_process_start_time(pid)
+                    if cur is None or abs(int(cur) - int(_stdio_starttimes[pid])) > 2:
+                        continue
+                except Exception:
+                    continue
+            elif create_time is None:
+                continue  # unverified identity -> never signal
+            if _terminate_then_kill(int(pid), create_time, boot):
+                terminated.append(int(pid))
+        return terminated
 
     async def _watch_stdio_children(self) -> None:
         """Poll child liveness during a stdio RPC; resolves when a tracked child dies so the caller cancels the RPC.

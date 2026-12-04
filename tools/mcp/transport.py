@@ -4,17 +4,20 @@ protocol negotiation and initial tool discovery. Split from tools/mcp/client.py.
 
 import logging
 import asyncio
+import json
 import os
+import shutil
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Dict, Optional, Set
 from utils import normalize_proxy_url
 from agent.proxy_bypass import is_loopback_host, should_bypass_proxy
 from agent import runtime_cwd as _runtime_cwd
 from tools.mcp.errors import _MCP_HTTP_MAX_BODY_BYTES, NonMcpEndpointError, McpCredentialsRejectedError, _apply_identity_header, _credentials_rejected_error, _describe_http_failure, _handshake_answered_with_unsupported_version, _handshake_rejected_as_modern, _is_streamable_http_rejection, _make_http_rejection_recorder, _make_mcp_body_cap_transport, _make_redirect_header_stripper, _resolve_client_cert, _unwrap_exception_group
 from tools.mcp.lifecycle import _filter_mcp_children, _leader_start_time, _orphan_stdio_pid_servers, _orphan_stdio_pids, _stdio_pgids, _stdio_pids, _stdio_starttimes
-from hermes_cli.process_identity import own_process_groups, register_child, release_process_groups
+from hermes_cli.process_identity import _process_create_time, own_process_groups, register_child, release_process_groups
 from tools.mcp.common import _core
 from tools.mcp.node_abi import node_abi_error
 from tools.mcp import config as _config
@@ -161,6 +164,44 @@ def _sdk_unavailable_error(server_name: str) -> ImportError:
                            "run `hermes pm repair`.")
     return ImportError(f"MCP server '{server_name}' requires the 'mcp' Python SDK, but it is not "
                        "installed. Run `hermes setup` to install MCP support, then retry.")
+
+
+def _is_verified_gateway_owner() -> bool:
+    """True only when the current process is the verified running Hermes gateway."""
+    my_pid = os.getpid()
+    try:
+        from gateway.status import get_running_pid
+        if get_running_pid() == my_pid:
+            return True
+    except Exception:
+        pass
+    try:
+        from hermes_constants import get_hermes_home
+        gw_path = Path(get_hermes_home()) / "gateway_state.json"
+        if gw_path.is_file():
+            data = json.loads(gw_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and data.get("pid") == my_pid:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_stdio_release(command: str, args: list) -> str:
+    """Resolve the canonical realpath of the stdio binary or script for release-drift tracking."""
+    for arg in args or ():
+        if isinstance(arg, str) and arg and not arg.startswith("-") and os.path.exists(arg):
+            try:
+                return os.path.realpath(arg)
+            except OSError:
+                return arg
+    resolved = shutil.which(command) or command
+    if resolved and (os.path.exists(resolved) or os.path.isabs(resolved)):
+        try:
+            return os.path.realpath(resolved)
+        except OSError:
+            return resolved
+    return resolved or ""
 
 
 class MCPServerTransportMixin:
@@ -341,9 +382,37 @@ class MCPServerTransportMixin:
             _stdio_pgids.update(new_pgids)
             _stdio_starttimes.update(new_starts)
         # Machine spawn ledger (startup sweeps reap orphans after an unclean exit); best-effort.
+        cfg = getattr(self, "_config", None) or {}
+        ownership_mode = str(cfg.get("ownership_mode") or ("exclusive" if getattr(self, "_single_instance", False) else "shared"))
+        if cfg.get("persistent"):
+            lifecycle_policy = "persistent"
+        elif cfg.get("detached"):
+            lifecycle_policy = "detached"
+        elif ownership_mode == "shared" and _is_verified_gateway_owner():
+            lifecycle_policy = "gateway-scoped"
+        else:
+            lifecycle_policy = "session-scoped"
+        resolved_release = getattr(self, "_stdio_resolved_release", "") or ""
         for _pid in new_pids:
             try:
-                register_child(_pid, "mcp-helper")
+                pgid = new_pgids.get(_pid)
+                pgid_leader_birth = _process_create_time(pgid) if pgid is not None else None
+                detail = {
+                    "subsystem": "mcp",
+                    "lifecycle_policy": lifecycle_policy,
+                    "ownership_mode": ownership_mode,
+                    "worker_id": self.name,
+                    "resolved_release": resolved_release,
+                    "pgid": pgid,
+                    "pgid_leader_birth": pgid_leader_birth,
+                    "health": getattr(self, "_health", "healthy") or "healthy",
+                    "circuit_state": getattr(self, "_circuit_state", "closed") or "closed",
+                    "restart_budget_remaining": getattr(self, "_restart_budget_remaining", None),
+                }
+                try:
+                    register_child(_pid, "mcp-helper", detail=detail)
+                except TypeError:
+                    register_child(_pid, "mcp-helper")
             except Exception:
                 logger.debug("spawn-ledger register_child failed for MCP helper pid %s", _pid, exc_info=True)
         # Hand the pgroups to the shared parent-death supervisor so an ungraceful exit of this
@@ -423,6 +492,7 @@ class MCPServerTransportMixin:
         # Subprocess stderr goes to ~/.hermes/logs/mcp-stderr.log so banners can't corrupt the TUI.
         _config._write_stderr_log_header(self.name)
         stderr = _config._StderrTee(_config._get_mcp_stderr_log())
+        self._stdio_resolved_release = _resolve_stdio_release(command, args)
         try:
             async with _core.stdio_client(server_params, errlog=stderr.sink) as (read_stream, write_stream):
                 # New PIDs for force-kill cleanup, minus non-MCP children (slash_worker, LSP) racing

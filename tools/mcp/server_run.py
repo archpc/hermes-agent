@@ -134,6 +134,15 @@ class MCPServerRunMixin:
                                            "healthy; triggering reconnect (state: connected → degraded)",
                                            self.name)
                             break
+                        if callable(getattr(self, "_stdio_release_dir_missing", None)) and self._stdio_release_dir_missing():
+                            logger.warning("MCP server '%s' stdio resolved_release directory missing on disk; "
+                                           "marking failed_init and triggering controlled recovery", self.name)
+                            if callable(getattr(self, "mark_failed_init", None)):
+                                self.mark_failed_init("resolved_release directory missing on disk")
+                            if callable(getattr(self, "terminate_wedged_stdio_children", None)):
+                                self.terminate_wedged_stdio_children()
+                            self._reconnect_event.set()
+                            break
                         self._mark_session_proven()
                     continue
                 # Timeout: probe for a stale session — NEVER while an RPC is in flight (a
@@ -365,6 +374,14 @@ class MCPServerRunMixin:
         if not await self._prepare_run(config):
             return
         self._reconnect_retries = 0
+        if not hasattr(self, "_circuit_state"):
+            self._circuit_state = "closed"
+        if getattr(self, "_restart_budget_remaining", None) is None:
+            self._restart_budget_remaining = _core._MAX_RECONNECT_RETRIES
+        if not hasattr(self, "_restart_history"):
+            self._restart_history = []
+        if not hasattr(self, "_health"):
+            self._health = "healthy"
         budget = _RetryBudget()
         rebuild = False
         while True:
@@ -428,7 +445,30 @@ class MCPServerRunMixin:
         # here let such servers respawn forever (#62212 — 6212 spawns in 63h). Only clear the
         # consecutive-failure budget once the session PROVED healthy — survived >=1 full keepalive interval
         # or served >=1 successful tool call (_mark_session_proven).
-        if self._teardown_race and not self._session_proven:
+        if getattr(self, "_health", "") == "failed_init":
+            history = list(getattr(self, "_restart_history", []) or [])
+            history.append({"ts": time.time(), "reason": getattr(self, "_failed_init_reason", None) or "failed_init",
+                            "exit_code": None, "signal": None})
+            self._restart_history = history
+            rem = getattr(self, "_restart_budget_remaining", None)
+            if isinstance(rem, int):
+                rem = max(0, rem - 1)
+                self._restart_budget_remaining = rem
+            if rem is not None and rem <= 0:
+                self._circuit_state = "open"
+                self._health = "circuit_open"
+                self._log_park(
+                    "MCP server '%s': failed_init exhausted restart budget; opening circuit breaker and parking",
+                    self.name)
+                quiet = bool(callable(getattr(self, "_stdio_release_dir_missing", None))
+                             and self._stdio_release_dir_missing())
+                if await self._park("after failed_init circuit open", quiet=quiet):
+                    return False
+                self._reconnect_retries, budget.backoff = _core._MAX_RECONNECT_RETRIES, 1.0
+                self._circuit_state = "half_open"
+            else:
+                self._circuit_state = "half_open"
+        elif self._teardown_race and not self._session_proven:
             logger.info("MCP server '%s': reconnect after teardown race (in-flight calls were failed); "
                         "not charging the rapid-drop budget", self.name)
             self._teardown_race, budget.backoff = False, 1.0
@@ -448,10 +488,10 @@ class MCPServerRunMixin:
         self.session = None
         return True
 
-    async def _park_and_rearm(self, revival_reason: str, budget: _RetryBudget) -> bool:
+    async def _park_and_rearm(self, revival_reason: str, budget: _RetryBudget, quiet: bool = False) -> bool:
         """Park; on revival leave ONE probe per wake so a still-dead server re-parks instead of
         burning 5 rapid retries. False on shutdown."""
-        if await self._park(revival_reason):
+        if await self._park(revival_reason, quiet=quiet):
             return False
         self._reconnect_retries, budget.backoff = _core._MAX_RECONNECT_RETRIES, 1.0
         return True
@@ -480,6 +520,33 @@ class MCPServerRunMixin:
         """Transport raised: classify, then run the initial-connect or reconnect ladder. False = exit."""
         # Unwrap anyio TaskGroup wrappers: the group's str() hides the root cause.
         root = _errors._unwrap_exception_group(exc)
+        from tools.mcp.health import is_fatal_init_error
+        release_missing = bool(
+            callable(getattr(self, "_stdio_release_dir_missing", None)) and self._stdio_release_dir_missing()
+        )
+        if is_fatal_init_error(root) or release_missing:
+            reason = "resolved_release directory missing on disk" if release_missing else str(root)
+            if callable(getattr(self, "mark_failed_init", None)):
+                self.mark_failed_init(reason)
+            if callable(getattr(self, "terminate_wedged_stdio_children", None)):
+                self.terminate_wedged_stdio_children()
+            history = list(getattr(self, "_restart_history", []) or [])
+            history.append({"ts": time.time(), "reason": reason[:200], "exit_code": None, "signal": None})
+            self._restart_history = history
+            rem = getattr(self, "_restart_budget_remaining", None)
+            if isinstance(rem, int):
+                rem = max(0, rem - 1)
+                self._restart_budget_remaining = rem
+            if rem is not None and rem <= 0:
+                self._circuit_state = "open"
+                self._health = "circuit_open"
+                self._log_park(
+                    "MCP server '%s': fatal init failure exhausted restart budget; opening circuit breaker and parking: %s",
+                    self.name, reason)
+                if not self._ever_connected:
+                    return await self._park_initial_failure(exc, "after failed_init circuit open", budget, quiet=release_missing)
+                return await self._park_and_rearm("after failed_init circuit open", budget, quiet=release_missing)
+            self._circuit_state = "half_open"
         failure_class = _errors._classify_mcp_failure(root)
         if self._is_recycled_stdio():
             logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed, marking unavailable "
