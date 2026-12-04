@@ -955,7 +955,8 @@ def content_hash(skill_path: Path) -> str:
 
 
 def scan_skill_cached(skill_path: Path, source: str = "community", *, source_url: str = "",
-                      cache_dir: Path | None = None, trust_level: str | None = None) -> tuple[ScanResult, dict]:
+                      cache_dir: Path | None = None, trust_level: str | None = None,
+                      write_cache: bool = True) -> tuple[ScanResult, dict]:
     """Scan plus attestation dict; the cache (keyed by content digest + source identity) only serves exact
     current content under the current scanner version."""
     digest = _content_digest(skill_path)
@@ -978,9 +979,10 @@ def scan_skill_cached(skill_path: Path, source: str = "community", *, source_url
         provenance = {**expected, "verdict": result.verdict, "trust_level": result.trust_level, "findings": findings,
                       "rules": sorted({item["pattern_id"] for item in findings}), "scanned_at": result.scanned_at,
                       "summary": result.summary, "fresh": True}
-        with suppress(OSError):
-            cache_root.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+        if write_cache:
+            with suppress(OSError):
+                cache_root.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
     result.scan_provenance = provenance
     return result, provenance
 

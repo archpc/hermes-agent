@@ -65,7 +65,9 @@ async def show_tools(connection, ref, params):
     """``/tools``: the session's catalog as main's CLI listed it (``get_tool_definitions`` with the
     session's toolsets, pre tool_search assembly), resolved in the owner, where the MCP and plugin
     tools live. Rows carry the first description sentence, grouped by toolset."""
-    if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
+    if (not isinstance(params, dict) or set(params) - {'session_id', 'profile', 'metadata_only'}
+            or not isinstance(ref.session_id, str) or not ref.session_id
+            or type(params.get('metadata_only', False)) is not bool):
         raise AuthorityRefusal('invalid_params')
     authority = connection.authority
     if ref.session_id not in authority.sessions:
@@ -90,6 +92,10 @@ async def show_tools(connection, ref, params):
                     (config.get('agent') or {}).get('disabled_toolsets')) or None,
                     policy.platform if policy is not None else 'cli',
                     oneshot=policy is not None and policy.source == 'oneshot')
+            if params.get('metadata_only', False):
+                from hermes_cli.capability_find import registered_tools
+                rows = list(registered_tools(enabled, disabled))
+                return {'sections': [], 'total': 0, 'registrations': rows}
             tools = tool_schemas.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled,
                                                      quiet_mode=True, skip_tool_search_assembly=True)
             sections = {}

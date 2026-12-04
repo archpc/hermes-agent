@@ -1253,6 +1253,15 @@ def _(rid, params: dict) -> dict:
 # ─── Tools / toolsets / agents ───────────────────────────────────────────────
 @_rpc("tools.show", 5034)
 def _(rid, params: dict) -> dict:
+    if (not isinstance(params, dict) or set(params) - {"session_id", "profile", "metadata_only"}
+            or type(params.get("metadata_only", False)) is not bool):
+        return _err(rid, 4001, "invalid_params")
+    if params.get("metadata_only", False):
+        session = _sessions.get(params.get("session_id", ""))
+        with _session_profile_runtime_scope(session or {}):
+            from hermes_cli.capability_find import registered_tools
+            rows = list(registered_tools(*_session_toolsets(session)))
+        return _ok(rid, {"sections": [], "total": 0, "registrations": rows})
     mt = _tools_mod("tools.schemas")
     session = _sessions.get(params.get("session_id", ""))
     enabled, disabled = _session_toolsets(session)

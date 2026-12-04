@@ -632,7 +632,7 @@ _PROJECT_SCAN_SOURCE = "project-local"
 _PROJECT_QUARANTINE_CACHE: dict[str, bool] = {}  # skill_dir -> quarantined
 
 
-def is_quarantined_project_skill(skill_md) -> bool:
+def is_quarantined_project_skill(skill_md, *, write_cache: bool = True) -> bool:
     """True when a project skill's scan verdict is ``dangerous``. Fail-closed: a
     scanner crash or missing scanner quarantines the skill. Scans
     unconditionally — non-project callers should not call this."""
@@ -647,22 +647,25 @@ def is_quarantined_project_skill(skill_md) -> bool:
         from tools.skills_guard import scan_skill_cached
         from hermes_constants import get_hermes_home
         cache_dir = get_hermes_home() / "cache" / "project_skill_scans"
-        result, _prov = scan_skill_cached(skill_dir, source=_PROJECT_SCAN_SOURCE, cache_dir=cache_dir)
+        result, _prov = scan_skill_cached(skill_dir, source=_PROJECT_SCAN_SOURCE, cache_dir=cache_dir,
+                                          write_cache=write_cache)
         quarantined = result.verdict == "dangerous"
         if quarantined:
             logger.warning("Project skill quarantined (verdict=dangerous): %s — %s", skill_dir, result.summary)
     except Exception:
         logger.warning("Project skill scan failed — quarantining (fail closed): %s", skill_dir, exc_info=True)
         quarantined = True
-    _PROJECT_QUARANTINE_CACHE[key] = quarantined
+    if write_cache:
+        _PROJECT_QUARANTINE_CACHE[key] = quarantined
     return quarantined
 
 
-def iter_project_skill_files(project_dir: Path):
+def iter_project_skill_files(project_dir: Path, *, write_cache: bool = True):
     """Yield non-quarantined SKILL.md files under a trusted project dir — the
     single iteration chokepoint for the project tier, so the quarantine cannot
     be bypassed by a call site forgetting the check."""
-    yield from (p for p in iter_skill_index_files(project_dir, "SKILL.md") if not is_quarantined_project_skill(p))
+    yield from (p for p in iter_skill_index_files(project_dir, "SKILL.md")
+                if not is_quarantined_project_skill(p, write_cache=write_cache))
 
 
 def normalize_skill_lookup_name(identifier: str) -> str:

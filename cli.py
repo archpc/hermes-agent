@@ -1126,6 +1126,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         "exit": ("_cmd_exit", True), "quit": ("_cmd_exit", True), "help": ("_cmd_help", True),
         "palette": ("_open_command_palette", False), "whoami": ("_handle_whoami_command", False),
         "profile": ("_handle_profile_command", False), "toolsets": ("show_toolsets", False),
+        "find": ("_handle_find_command", True),
         "config": ("show_config", False), "redraw": ("_cmd_redraw", True), "clear": ("_cmd_clear", True),
         "history": ("show_history", False), "title": ("_cmd_title", True), "new": ("_cmd_new", True),
         "model": ("_handle_model_switch", True),
@@ -1187,6 +1188,10 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             # one-shot (cleared on the next submitted input, whether it's the selection or anything else).
             # See #34584.
             self._pending_resume_sessions = None
+        if canonical == "find":
+            # Passive discovery: recorded in /stats above, but must not publish the query to plugin observers.
+            self._handle_find_command(cmd_original)
+            return True
 
         entry = self._slash_handler(canonical)
         from hermes_cli.gateway_setting_commands import run as run_gateway_setting

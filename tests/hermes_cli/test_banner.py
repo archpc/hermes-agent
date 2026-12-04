@@ -143,8 +143,7 @@ def test_model_stack_banner_uses_session_override_and_configured_roles(tmp_path,
     assert "Compression: nous · vendor/summarizer @ off" in output
     assert "Vision: auto-resolved" in output
     assert output.index("Main:") < output.index("Vision:") < output.index("/tmp/project")
-    assert "/tools · /skills · /plugins" in output
-    assert "/find" not in output
+    assert "/tools · /skills · /plugins · /find" in output
     assert "0 tools · 0 skills" in output
     assert "Available Tools" not in output and "Available Skills" not in output
     assert "Nous Research" not in output

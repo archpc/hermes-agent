@@ -698,6 +698,11 @@ class CLIInfoMixin:
         else:
             _cprint(f"  {_DIM}{t('cli.help.paste_image_hint')}{_RST}\n")
 
+    def _handle_find_command(self, command: str):
+        from hermes_cli.capability_find import show_find
+        parts = command.split(maxsplit=1)
+        show_find(self, parts[1] if len(parts) > 1 else "")
+
     def show_tools(self):
         """Display available tools with kawaii ASCII art."""
         from hermes_cli.gateway_tools import session_tools

@@ -216,26 +216,28 @@ def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
         return False
 
 
-def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
+def skill_search_dirs(*, include_project: bool = True) -> tuple[list[tuple[int, Path]], Path]:
     """(``(tier, dir)`` roots in precedence order, active_skills_dir) — the shared
     ``agent.skill_utils.get_skill_search_roots`` order with the live profile dir (dropped if absent)."""
     from agent.skill_utils import TIER_LOCAL, get_skill_search_roots
     active_skills_dir = _skills_dir()
-    roots = [(t, d) for t, d in get_skill_search_roots(active_skills_dir)
+    roots = [(t, d) for t, d in get_skill_search_roots(active_skills_dir, include_project=include_project)
              if t != TIER_LOCAL or d.exists()]
     return roots, active_skills_dir
 
 
-def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
+def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False,
+                   include_project: bool = True, write_quarantine_cache: bool = True) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too."""
     from agent.skill_utils import (
         TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
-    cache_key = ("with_disabled" if skip_disabled else "filtered", include_hidden)
+    key = ("with_disabled" if skip_disabled else "filtered", include_hidden)
+    cache_key = key if include_project else (*key, "without_project")
     disabled = set() if skip_disabled else _get_disabled_skill_names()
-    roots, _ = skill_search_dirs()
+    roots, _ = skill_search_dirs() if include_project else skill_search_dirs(include_project=False)
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     now = time.monotonic()
     cached = _SKILLS_CACHE.get(cache_key)
@@ -245,7 +247,10 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
         return [dict(s) for s in cached[2]]
     scanned = []
     for tier, scan_dir in roots:  # project dirs go through the quarantine chokepoint
-        _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d: iter_skill_index_files(d, "SKILL.md")
+        if tier == TIER_PROJECT:
+            _iter = lambda d: iter_project_skill_files(d, write_cache=write_quarantine_cache)
+        else:
+            _iter = lambda d: iter_skill_index_files(d, "SKILL.md")
         for skill_md in _iter(scan_dir):
             if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                 continue
@@ -270,16 +275,19 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
               if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills)
+    if write_quarantine_cache:
+        _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 
 
-def find_all_skills(*, skip_disabled: bool = False) -> list[dict[str, Any]]:
+def find_all_skills(*, skip_disabled: bool = False, include_project: bool = True,
+                    write_quarantine_cache: bool = True) -> list[dict[str, Any]]:
     """Loadable skills (name, description, category): ``name`` is what skill_view() accepts —
     the declared name, or the exact relative path for a same-tier duplicate. Shadowed and
     unloadable copies are left out. ``skip_disabled=True`` ignores disabled state (config UI)."""
     return [{"name": s["load_name"], "description": s["description"], "category": s["category"]}
-            for s in _skill_catalog(skip_disabled=skip_disabled) if s["load_name"]]
+            for s in _skill_catalog(skip_disabled=skip_disabled, include_project=include_project,
+                                    write_quarantine_cache=write_quarantine_cache) if s["load_name"]]
 
 
 def sort_skills(skills: list[dict[str, Any]]) -> list[dict[str, Any]]:

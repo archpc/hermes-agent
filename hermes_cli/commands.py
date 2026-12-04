@@ -242,6 +242,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                desktop="terminal"),
     CommandDef("toolsets", "List available toolsets", "Tools & Skills",
                cli_only=True, desktop="terminal"),
+    CommandDef("find", "Find commands, tools, installed skills, plugins, and MCP capabilities", "Tools & Skills",
+               cli_only=True, desktop="terminal", args_hint="<query> [--catalog]", subcommands=("--catalog",)),
     CommandDef("skills", "Search, install, inspect, or manage skills",
                "Tools & Skills", cli_only=True,
                gateway_config_gate="skills.write_approval",

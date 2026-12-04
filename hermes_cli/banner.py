@@ -707,7 +707,7 @@ def _banner_skill_lines(skills_by_category: dict[str, list[str]], skills_enabled
     return lines
 
 
-DISCOVERY_SHORTCUTS = "/tools · /skills · /plugins"
+DISCOVERY_SHORTCUTS = "/tools · /skills · /plugins · /find"
 
 
 def build_welcome_banner(

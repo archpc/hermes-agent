@@ -58,12 +58,24 @@ class ToolShowSection(Result):
     tools: list[ToolShowRow]
 
 
+class ToolShowParams(_SessionScoped):
+    metadata_only: bool = False
+
+
+class ToolRegistration(Result):
+    name: str
+    description: str
+    toolset: str
+    state: str
+
+
 class ToolsShowResult(Result):
     sections: list[ToolShowSection]
     total: int
+    registrations: list[ToolRegistration] | None = None
 
 
-method("tools.show", params=_SessionScoped, result=ToolsShowResult,
+method("tools.show", params=ToolShowParams, result=ToolsShowResult,
        doc="The /tools listing grouped by toolset, including tools deferred behind the tool_search bridge.")
 
 
