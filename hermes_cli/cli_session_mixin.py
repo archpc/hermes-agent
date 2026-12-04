@@ -1306,7 +1306,7 @@ def _print_exit_usage_receipt(cli_obj) -> None:
         if cache_tokens > 0:
             token_parts.append(f"{cache_tokens:,} cache")
         if total.tokens.reasoning_tokens > 0:
-            token_parts.append(f"{total.tokens.reasoning_tokens:,} reasoning")
+            token_parts.append(f"incl. {total.tokens.reasoning_tokens:,} reasoning")
 
         summary = f"{total.total_tokens:,} tokens ({', '.join(token_parts)}) · {_format_usage_cost(total)}"
         print(t("cli.session.exit_label_usage", summary=summary))
