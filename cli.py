@@ -1132,6 +1132,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         "retry": ("_cmd_retry", True), "prompt": ("_handle_prompt_compose_command", True),
         "undo": ("_cmd_undo", True), "save": ("save_conversation", True), "skills": ("_cmd_skills", True),
         "platforms": ("_cmd_platforms", True), "status": ("_show_session_status", False),
+        "stats": ("_handle_stats_command", True), "tokens": ("_handle_tokens_command", True),
         "context": ("_show_context_breakdown", True),
         "statusbar": ("_cmd_statusbar", True), "verbose": ("_handle_verbose_command", True), "yolo": ("_toggle_yolo", False),
         "compress": ("_manual_compress", True), "insights": ("_show_insights", True), "update": ("_cmd_update", True),

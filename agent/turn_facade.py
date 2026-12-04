@@ -88,6 +88,16 @@ class TurnFacadeMixin:
             "platform": getattr(self, "platform", None) or "",
         }
         relay_turn_id = f"{session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
+        # Live runtime telemetry: fail-open, never changes turn behavior.
+        telemetry = telemetry_turn_id = None
+        telemetry_status = telemetry_exit_reason = telemetry_error = None
+        with suppress(Exception):
+            from agent.session_telemetry import get_or_create_telemetry
+
+            telemetry = get_or_create_telemetry(self)
+            telemetry_turn_id = telemetry.start_turn(
+                task_id=effective_task_id, session_id=session_id, turn_id=relay_turn_id,
+            )
         self._relay_pending_turn_id = relay_turn_id
         relay_parent_session_id = (
             str(getattr(self, "_parent_session_id", None) or "")
@@ -117,6 +127,10 @@ class TurnFacadeMixin:
                 relay_outcome = (
                     "cancelled" if admission.early_result.get("interrupted") else "timed_out"
                 )
+                telemetry_status = (
+                    "interrupted" if admission.early_result.get("interrupted") else "timed_out"
+                )
+                telemetry_exit_reason = relay_outcome
                 return admission.early_result
             lease = admission.lease
             conversation_history = admission.conversation_history
@@ -193,6 +207,14 @@ class TurnFacadeMixin:
                 else "failed" if terminal.get("failed") is True
                 else "success"
             )
+            telemetry_status = (
+                "interrupted" if terminal.get("interrupted") is True
+                else "failed" if terminal.get("failed") is True
+                else "completed"
+            )
+            telemetry_exit_reason = terminal.get("exit_reason") or relay_outcome
+            if terminal.get("error"):
+                telemetry_error = terminal.get("error")
             relay_runtime.SESSION_COORDINATOR.finish_logical_calls(relay_turn, outcome=relay_outcome)
             if task_started:
                 task_finished = True
@@ -203,8 +225,14 @@ class TurnFacadeMixin:
                 type(exc).__name__ == "CancelledError"
             ):
                 relay_outcome = "cancelled"
+                telemetry_status = "cancelled"
             elif isinstance(exc, TimeoutError):
                 relay_outcome = "timed_out"
+                telemetry_status = "timed_out"
+            else:
+                telemetry_status = "failed"
+            telemetry_error = exc
+            telemetry_exit_reason = relay_outcome
             if relay_turn is not None:
                 relay_runtime.SESSION_COORDINATOR.finish_logical_calls(
                     relay_turn, outcome=relay_outcome
@@ -242,6 +270,19 @@ class TurnFacadeMixin:
                     # Balance note_turn_started so the idle queue's live-turn count cannot leak.
                     with suppress(Exception):
                         _review_queue.note_turn_finished()
+                    # Close the live telemetry turn once, whatever exit path was taken.
+                    with suppress(Exception):
+                        if telemetry is not None and telemetry_turn_id:
+                            _fallback_status = {
+                                "success": "completed", "cancelled": "cancelled",
+                                "timed_out": "timed_out", "failed": "failed",
+                            }.get(relay_outcome, "failed")
+                            telemetry.finish_turn(
+                                turn_id=telemetry_turn_id,
+                                status=telemetry_status or _fallback_status,
+                                exit_reason=telemetry_exit_reason or relay_outcome,
+                                error=telemetry_error,
+                            )
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""

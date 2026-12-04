@@ -21,6 +21,28 @@ def _safe_int(value: Any) -> int | None:
         return None
 
 
+def _session_telemetry_for(compressor: Any) -> Any:
+    """The live SessionTelemetry bound to *compressor*, or ``None`` (fail-open)."""
+    try:
+        from agent.session_telemetry import telemetry_for_compressor
+
+        return telemetry_for_compressor(compressor)
+    except Exception:
+        return None
+
+
+def _fallback_used_for(compressor: Any, telemetry: dict[str, Any]) -> bool:
+    """True when this attempt's summary came from a fallback route or model."""
+    if telemetry.get("fallback_used"):
+        return True
+    if telemetry.get("method") in {"deterministic_fallback", "aux_fallback_main"}:
+        return True
+    return bool(
+        getattr(compressor, "_last_summary_fallback_used", False)
+        or getattr(compressor, "_last_aux_model_failure_model", None)
+    )
+
+
 class CompressionTelemetryMixin:
     """Per-attempt telemetry dict: seeded at attempt start, filled by each compression phase."""
 
@@ -60,6 +82,16 @@ class CompressionTelemetryMixin:
             "prepared_summary": False,
         }
         self._active_compression_telemetry = self._last_compression_telemetry = telemetry
+        try:
+            _tel = _session_telemetry_for(self)
+            if _tel is not None:
+                _tel.begin_compression(
+                    attempt_id=telemetry["attempt_id"],
+                    trigger_source=telemetry["trigger_source"],
+                    method="none",
+                )
+        except Exception:
+            pass
         return telemetry
 
     def _record_compression_regions(
@@ -113,6 +145,12 @@ class CompressionTelemetryMixin:
         if isinstance(telemetry, dict):
             telemetry["fallback_used"] = True
             telemetry["failure_class"] = telemetry.get("failure_class") or "aux_model_fallback"
+            try:
+                _tel = _session_telemetry_for(self)
+                if _tel is not None:
+                    _tel.record_compression_fallback(attempt_id=telemetry.get("attempt_id"))
+            except Exception:
+                pass
         # The user warning says "summarised with your main model": only the main-agent route earns it, never a
         # fallback_chain entry that happens to share the model name on another provider.
         if str(route.get("fallback_label") or "").startswith("main-agent("):
@@ -145,6 +183,22 @@ class CompressionTelemetryMixin:
             token_count_method="estimate_rough", tool_results_pruned=tool_results_pruned,
             reasoning_items_pruned=reasoning_items_pruned,
         )
+        try:
+            _tel = _session_telemetry_for(self)
+            if _tel is not None:
+                _tel.finish_compression(
+                    attempt_id=telemetry.get("attempt_id"),
+                    status="completed",
+                    method=telemetry.get("method"),
+                    tokens_before=tokens_before,
+                    tokens_after=tokens_after,
+                    tokens_reclaimed=tokens_before - tokens_after,
+                    messages_before=messages_before,
+                    messages_after=len(compressed),
+                    fallback_used=_fallback_used_for(self, telemetry),
+                )
+        except Exception:
+            pass
 
     def _record_committed_compression_effect(
         self, messages_before: list[dict[str, Any]], messages_after: list[dict[str, Any]],
@@ -160,3 +214,19 @@ class CompressionTelemetryMixin:
             tokens_before=tokens_before, tokens_after=tokens_after,
             tokens_reclaimed=tokens_before - tokens_after, token_count_method="estimate_rough",
         )
+        try:
+            _tel = _session_telemetry_for(self)
+            if _tel is not None:
+                _tel.finish_compression(
+                    attempt_id=telemetry.get("attempt_id"),
+                    status="completed",
+                    method=telemetry.get("method"),
+                    tokens_before=tokens_before,
+                    tokens_after=tokens_after,
+                    tokens_reclaimed=tokens_before - tokens_after,
+                    messages_before=len(messages_before),
+                    messages_after=len(messages_after),
+                    fallback_used=_fallback_used_for(self, telemetry),
+                )
+        except Exception:
+            pass

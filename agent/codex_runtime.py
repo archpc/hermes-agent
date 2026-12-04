@@ -1294,6 +1294,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if getattr(agent, "_last_api_first_chunk_at", None) is None:
             agent._last_api_first_chunk_at = now
         has_progress = _codex_event_has_content(event)
+        with suppress(Exception):
+            _tel = getattr(agent, "_session_telemetry", None)
+            _rid = getattr(agent, "_session_telemetry_active_request_id", None)
+            if _tel is not None and _rid:
+                _tel.note_chunk(_rid, mono=time.monotonic(), has_content=bool(has_progress))
         first_event = first_progress = False
         if watchdog_state is not None:
             with watchdog_state.lock:

@@ -120,6 +120,276 @@ def banner_plan(cli, console) -> BannerPlan:
         provider=cli.provider, context_marker=agent_context_marker(agent) if agent is not None else ""))
 
 
+def _stats_view(
+    args: list[str], default: str = "", *, allowed: tuple[str, ...] | None = None,
+) -> str | None:
+    """Resolve ``/stats`` arguments to a view name (``"json"``/``"help"``), or None when invalid.
+
+    ``/stats`` -> *default*; ``/stats tokens`` -> ``tokens``; ``--json``/``json`` (also as a
+    trailing argument) -> ``json``; ``help``/``-h``/``--help`` -> ``help``. Anything else is
+    an invalid argument list, so the caller prints usage instead of collecting a payload.
+    *allowed* narrows the view set (``/tokens`` only accepts its own view plus json/help).
+    """
+    from hermes_cli.stats_contract import STATS_SUBCOMMANDS
+    views = tuple(allowed) if allowed is not None else STATS_SUBCOMMANDS
+    if not args:
+        return default
+    head = str(args[0]).strip().lower()
+    if head in {"--json", "json"}:
+        view = "json"
+    elif head in {"-h", "--help", "help", "?"}:
+        view = "help"
+    elif head.startswith("--") and head[2:] in views:
+        view = head[2:]
+    elif head in views:
+        view = head
+    else:
+        return None
+    extras = [str(extra).strip().lower() for extra in args[1:]]
+    if not extras:
+        return view
+    if all(extra in {"json", "--json"} for extra in extras) and view not in {"help"}:
+        return "json"
+    return None
+
+
+def _stats_width() -> int:
+    """Terminal width for an adaptive stats render (100 when stdout is a pipe)."""
+    try:
+        return int(shutil.get_terminal_size((100, 24)).columns)
+    except Exception:
+        return 100
+
+
+def _stats_emit(text: str) -> None:
+    """Print one stats view so pipes, tmux, the slash worker, and the live TUI all capture it.
+
+    ``print`` is what ``tui_gateway/slash_worker.py`` redirects, and ``_cli_visible_print``
+    routes through ``_cprint`` when a prompt_toolkit app owns the terminal -- the same path
+    every other inline command uses, so the prompt/spinner is repainted around the block
+    instead of being corrupted by it.
+    """
+    if not text:
+        return
+    try:
+        from hermes_cli.cli_render import _cli_visible_print
+        _cli_visible_print(text)
+    except Exception:
+        print(text)
+
+
+def _redact_stats_debug(text: str) -> str:
+    """Force-redact a rendered ``/stats debug`` view (belt and suspenders over the collector)."""
+    try:
+        from agent.redact import redact_sensitive_text
+        return redact_sensitive_text(text, force=True)
+    except Exception:
+        return text
+
+
+def _mono_intervals(
+    records: Any, start_key: str = "start_mono", end_key: str = "end_mono",
+) -> list[tuple[float, float]]:
+    """Validated ``(start, end)`` monotonic pairs from raw telemetry records."""
+    intervals: list[tuple[float, float]] = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        start, end = record.get(start_key), record.get(end_key)
+        if isinstance(start, (int, float)) and not isinstance(start, bool) \
+                and isinstance(end, (int, float)) and not isinstance(end, bool):
+            intervals.append((float(start), float(end)))
+    return intervals
+
+
+def _float_samples(records: Any, key: str) -> list[float]:
+    """Finite float samples for one record field (bools and None skipped)."""
+    samples: list[float] = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        value = record.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            samples.append(float(value))
+    return samples
+
+
+def _fallback_stats_payload(cli) -> dict[str, Any]:
+    """Minimal contract-shaped payload when ``hermes_cli.stats_collector`` is unavailable.
+
+    Live unit tests for this surface must not depend on the collector landing first; the
+    fallback reads only the in-memory telemetry snapshot (``agent._session_telemetry``) and
+    the CLI's own session identity. Read-only: no DB, no LLM, no network, no history writes.
+    """
+    from hermes_cli.stats_contract import (
+        STATS_SCHEMA_VERSION, aggregate_duration, build_token_bucket, compute_distribution,
+        peak_concurrency, sum_token_buckets, union_duration, utc_iso,
+    )
+
+    now_utc = time.time()
+    agent = getattr(cli, "agent", None)
+    snapshot: dict[str, Any] = {}
+    telemetry = getattr(agent, "_session_telemetry", None)
+    if telemetry is not None:
+        try:
+            snapshot = telemetry.snapshot() or {}
+        except Exception:
+            snapshot = {}
+
+    turns = [turn for turn in (snapshot.get("turns") or []) if isinstance(turn, dict)]
+    requests = [req for req in (snapshot.get("requests") or []) if isinstance(req, dict)]
+    tool_records = [tool for tool in (snapshot.get("tools") or []) if isinstance(tool, dict)]
+    # An empty snapshot means "no live telemetry", not "measured zero" -- keep the counters
+    # unmeasured (None) so the renderer shows n/a instead of fabricating zeroes.
+    has_snapshot = bool(snapshot)
+
+    started_utc = snapshot.get("session_started_utc")
+    age = max(0.0, now_utc - float(started_utc)) if isinstance(started_utc, (int, float)) else None
+    active = union_duration(_mono_intervals(turns)) if turns else None
+    idle = max(0.0, age - active) if age is not None and active is not None else None
+
+    proposed_model = getattr(cli, "model", None) or getattr(agent, "model", None)
+    bucket = sum_token_buckets([turn.get("tokens") or {} for turn in turns]) if turns else build_token_bucket(available=False)
+    last_turn = None
+    if turns:
+        latest = dict(turns[-1])
+        latest["started_at_utc"] = utc_iso(latest.get("started_at_utc"))
+        latest["ended_at_utc"] = utc_iso(latest.get("ended_at_utc"))
+        last_turn = latest
+
+    tool_intervals = _mono_intervals(tool_records)
+    by_tool: dict[str, list[dict[str, Any]]] = {}
+    for tool in tool_records:
+        by_tool.setdefault(str(tool.get("tool_name") or "?"), []).append(tool)
+    tool_rows = []
+    for name, records in by_tool.items():
+        durations = _float_samples(records, "duration_s")
+        failures = sum(1 for r in records if r.get("is_error"))
+        tool_rows.append({
+            "tool_name": name, "calls": len(records), "measured_calls": len(records),
+            "failures": failures, "failure_rate": (failures / len(records)) if records else None,
+            "aggregate_time_s": aggregate_duration(_mono_intervals(records)),
+            "latency": compute_distribution(durations),
+        })
+    tool_rows.sort(key=lambda row: (-(row["aggregate_time_s"] or 0.0), -row["calls"]))
+
+    debug_events = [event for event in (snapshot.get("debug_events") or []) if isinstance(event, dict)]
+    return {
+        "schema_version": STATS_SCHEMA_VERSION,
+        "generated_at_utc": utc_iso(now_utc),
+        "session": {
+            "session_id": getattr(cli, "session_id", None),
+            "title": getattr(cli, "session_title", None),
+            "source": "cli",
+            "profile": None,
+            "model": proposed_model,
+            "provider": getattr(cli, "provider", None),
+            "billing_mode": None,
+            "started_at_utc": utc_iso(started_utc),
+            "ended_at_utc": None,
+            "session_age_s": age,
+            "active_wall_s": active,
+            "user_idle_s": idle,
+            "turn_count": len(turns) if has_snapshot else None,
+            "completed_turns": (sum(1 for t in turns if t.get("status") == "completed")
+                                if has_snapshot else None),
+            "failed_turns": (sum(1 for t in turns if t.get("status") == "failed")
+                             if has_snapshot else None),
+            "interrupted_turns": (sum(1 for t in turns if t.get("status") == "interrupted")
+                                  if has_snapshot else None),
+            "api_calls": sum(int(t.get("api_calls") or 0) for t in turns) if has_snapshot else None,
+            "tool_calls": sum(int(t.get("tool_calls") or 0) for t in turns) if has_snapshot else None,
+            "agent_running": bool(getattr(cli, "_agent_running", False)),
+            "resumed": False,
+            "legacy_historical": False,
+        },
+        "last_turn": last_turn,
+        "timings": {
+            "turn_duration": compute_distribution(_float_samples(turns, "duration_s")),
+            "request_latency": compute_distribution(_float_samples(requests, "latency_s")),
+            "ttfc": compute_distribution(_float_samples(requests, "ttfc_s")),
+            "ttft": compute_distribution(_float_samples(requests, "ttft_s")),
+            "generation_duration": compute_distribution(_float_samples(requests, "generation_s")),
+            "inter_chunk_gap": None,
+            "compression_duration": None,
+            "stall_count": sum(int(r.get("stall_count") or 0) for r in requests),
+            "stall_threshold_s": float(snapshot.get("stall_threshold_s") or 0.0) or 2.0,
+            "max_inter_chunk_gap_s": max(_float_samples(requests, "max_inter_chunk_gap_s"), default=None),
+            "streaming_output_tok_per_s": None,
+            "e2e_output_tok_per_s": None,
+            "compatible_streaming_requests": 0,
+            "compatible_e2e_requests": 0,
+            "runtime_overhead_s": None,
+        },
+        "tokens": {
+            "direct": bucket,
+            "auxiliary": build_token_bucket(available=False),
+            "delegated": build_token_bucket(available=False),
+            "inclusive": bucket,
+            "by_aux_task": {},
+            "context": {"used_tokens": None, "context_length": None,
+                        "occupancy_pct": None, "remaining_tokens": None},
+            "compression": {"count": 0, "fallback_streak": 0, "ineffective_count": 0,
+                            "overload_streak": 0, "tokens_before_total": None,
+                            "tokens_after_total": None, "tokens_reclaimed_total": None,
+                            "duration": None, "events": []},
+            "cost": {},
+        },
+        "tools": {
+            "total_calls": len(tool_records) if has_snapshot else None,
+            "measured_calls": len(tool_intervals) if has_snapshot else None,
+            "historical_unmeasured_calls": 0 if has_snapshot else None,
+            "total_failures": (sum(1 for tool in tool_records if tool.get("is_error"))
+                               if has_snapshot else None),
+            "wall_time_s": union_duration(tool_intervals) if tool_records else None,
+            "aggregate_time_s": aggregate_duration(tool_intervals) if tool_records else None,
+            "peak_concurrency": peak_concurrency(tool_intervals) if tool_records else None,
+            "concurrency_factor": None,
+            "latency": compute_distribution(_float_samples(tool_records, "duration_s")),
+            "by_tool": tool_rows,
+        },
+        "models": {"by_model_role": []},
+        "children": {
+            "total_children": len(snapshot.get("children") or []) if has_snapshot else None,
+            "outcomes": {name: (0 if has_snapshot else None) for name in (
+                "completed", "running", "failed", "timeout", "interrupted", "error")},
+            "aggregate_execution_s": None,
+            "wall_time_s": None,
+            "peak_concurrency": None,
+            "effective_parallelism": None,
+            "queue_wait": None,
+            "startup_overhead": None,
+            "task_duration": None,
+            "time_to_first_delegation_s": None,
+            "turn_to_first_delegation_s": None,
+            "coordinator_vs_delegated": {},
+            "orchestration_warnings": [],
+            "workers": [child for child in (snapshot.get("children") or []) if isinstance(child, dict)],
+        },
+        "debug": {
+            "summary": {
+                "requests": len(requests) if has_snapshot else None,
+                "retries": (sum(1 for r in requests if r.get("status") == "retried")
+                            if has_snapshot else None),
+                "reconnects": (sum(1 for e in debug_events if e.get("kind") == "reconnect")
+                               if has_snapshot else None),
+                "stalls": (sum(int(r.get("stall_count") or 0) for r in requests)
+                           if has_snapshot else None),
+                "timeouts": (sum(1 for r in requests if r.get("status") == "timed_out")
+                             if has_snapshot else None),
+                "cancellations": (sum(1 for e in debug_events if e.get("kind") == "cancellation")
+                                  if has_snapshot else None),
+                "errors": (sum(1 for r in requests if r.get("status") == "error")
+                           if has_snapshot else None),
+                "partial_streams": (sum(1 for r in requests if r.get("status") == "partial_stream")
+                                    if has_snapshot else None),
+            },
+            "requests": requests,
+            "events": debug_events,
+        },
+    }
+
+
 class CLIInfoMixin:
     """Informational views and reload flows for the interactive CLI: banner, help, tools, usage,
     insights, MCP/skills reload, bang shell."""
@@ -551,6 +821,74 @@ class CLIInfoMixin:
         each holding its own Ctrl+C wait (``gateway_connection.hold_wait``)."""
         from agent.memory_provider import spawn_context_thread
         spawn_context_thread(self.process_command, args=(text,), name="hermes-plugin-command").start()
+
+    def _should_handle_stats_command_inline(self, text: str, has_images: bool = False) -> bool:
+        """True when /stats or /tokens should run inline while the agent is busy.
+
+        Both are read-only snapshots of the running session (``busy_policy="dispatch"``); the
+        stats they show are exactly what the in-flight turn is producing, so queueing them
+        behind ``_pending_input`` would show a finished turn's numbers instead.
+        """
+        return self._busy_inline_command(text, has_images, ("stats", "tokens"))
+
+    def _handle_stats_command(self, cmd_original: str = ""):
+        """`/stats [last|tokens|tools|models|children|debug|json]` -- read-only session telemetry."""
+        self._run_stats_view(cmd_original, default="", command="stats")
+
+    def _handle_tokens_command(self, cmd_original: str = ""):
+        """`/tokens [json]` -- exact alias for `/stats tokens` (same renderer, same payload)."""
+        self._run_stats_view(cmd_original, default="tokens", command="tokens")
+
+    def _run_stats_view(self, cmd_original: str, *, default: str, command: str) -> None:
+        """Resolve, collect, render and print one stats view. Never raises into the REPL."""
+        from hermes_cli.stats_render import render_stats, stats_usage
+
+        parts = (cmd_original or "").split()
+        usage = stats_usage(command)
+        allowed = ("tokens",) if command == "tokens" else None
+        view = _stats_view(parts[1:], default, allowed=allowed)
+        if view is None:
+            args = " ".join(parts[1:])
+            print(f"  Unknown /{command} arguments: {args}" if args else f"  Usage: {usage}")
+            if args:
+                print(f"  Usage: {usage}")
+            return
+        if view == "help":
+            print(f"  Usage: {usage}")
+            return
+        try:
+            payload = self._collect_stats_payload()
+            text = render_stats(payload, view, width=_stats_width())
+        except Exception as exc:  # a broken collector must never break the prompt
+            print(f"  /{command} unavailable: {exc}")
+            return
+        if view == "debug":
+            text = _redact_stats_debug(text)
+        _stats_emit(text)
+
+    def _collect_stats_payload(self) -> dict[str, Any]:
+        """Collect one read-only telemetry payload (lazy collector import; clean fallback).
+
+        ``collect_session_stats`` opens SQLite read-only and merges the live telemetry
+        snapshot; it makes no LLM/network calls and never writes ``last_activity``. When the
+        collector module is not present yet (isolated unit tests) the fallback builds a
+        contract-shaped payload from the in-memory snapshot only.
+        """
+        session_id = getattr(self, "session_id", None)
+        agent = getattr(self, "agent", None)
+        session_db = getattr(self, "_session_db", None)
+        try:
+            from hermes_cli.stats_collector import collect_session_stats
+        except Exception:
+            return _fallback_stats_payload(self)
+        try:
+            payload = collect_session_stats(
+                session_id, agent=agent, session_db=session_db, cli=self)
+        except Exception as exc:
+            payload = _fallback_stats_payload(self)
+            payload["collector_error"] = f"{type(exc).__name__}: {exc}"
+            return payload
+        return payload if isinstance(payload, dict) else _fallback_stats_payload(self)
 
     def handle_bang_shell(self, text: str) -> bool:
         """Run a ``!<command>`` submission. Returns True when it was handled.

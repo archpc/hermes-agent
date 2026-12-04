@@ -8,7 +8,7 @@ redirect ``_model_request_active`` bracket and the response-vs-redirect crossing
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import logging
 import time
@@ -90,6 +90,47 @@ def perform_api_call(
 
     _use_streaming = _should_stream(agent)
 
+    # Live request telemetry (fail-open): identity + attempt, then chunk/usage
+    # accounting in the streaming helpers and finish_request below.
+    _telemetry = None
+    _telemetry_request_id = None
+    with suppress(Exception):
+        from agent.session_telemetry import get_or_create_telemetry
+
+        _telemetry = get_or_create_telemetry(agent)
+        _fallback_index = int(getattr(agent, "_fallback_index", 0) or 0)
+        _telemetry_request_id = _telemetry.begin_request(
+            request_id=str(api_request_id) if api_request_id else None,
+            role=(
+                "delegated" if getattr(agent, "is_subagent", False)
+                else "fallback" if _fallback_index > 0
+                else "direct"
+            ),
+            task=str(getattr(agent, "_turn_route_task", "") or ""),
+            model=str(agent.model or ""),
+            provider=str(agent.provider or ""),
+            api_mode=str(agent.api_mode or ""),
+            streaming=bool(_use_streaming),
+            attempt=int(retry_count or 0) + 1,
+        )
+        agent._session_telemetry_active_request_id = _telemetry_request_id
+
+    def _finish_request_telemetry(*, status: str | None = None, error: Any = None) -> None:
+        with suppress(Exception):
+            if _telemetry is not None and _telemetry_request_id:
+                _telemetry.finish_request(
+                    _telemetry_request_id,
+                    response=response if error is None else None,
+                    error=error,
+                    streaming=bool(_use_streaming),
+                    status=status,
+                )
+        with suppress(Exception):
+            if error is not None:
+                return  # keep the id so handle_api_error can attribute the failure
+            if getattr(agent, "_session_telemetry_active_request_id", None) == _telemetry_request_id:
+                agent._session_telemetry_active_request_id = None
+
     def _perform_api_call(next_api_kwargs):
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
@@ -136,13 +177,17 @@ def perform_api_call(
         if _model_request_active is not None:
             _model_request_active.set()
     try:
-        response = run_llm_execution_middleware(
-            api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
-            task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-            session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
-            provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
-            api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
-        )
+        try:
+            response = run_llm_execution_middleware(
+                api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
+                task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+                session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
+                provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
+                api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
+            )
+        except BaseException as _api_exc:
+            _finish_request_telemetry(error=_api_exc)
+            raise
     finally:
         with _bracket:
             if _model_request_active is not None:
@@ -154,12 +199,14 @@ def perform_api_call(
     if _redirect_crossed_response:
         # Response and redirect can cross threads: discard the now-stale
         # response and rebuild from the correction rather than lose it.
+        _finish_request_telemetry(status="retried")
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
         if agent.clear_interrupt(preserve_redirect=True):
             _retry.restart_with_redirected_messages = True
         else:
             interrupted = True
         return _verdict("break")
+    _finish_request_telemetry()
     return _verdict("fallthrough")
 
 

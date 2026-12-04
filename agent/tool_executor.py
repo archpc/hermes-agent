@@ -1039,6 +1039,10 @@ def _safe_callback(callback, label: str, *args, **kwargs) -> None:
 def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -> None:
     """Run user-visible and checkpoint preflight on final tool arguments."""
     function_name, function_args, effective_task_id, tool_call_id = ref.name, ref.args, ref.task_id, ref.call_id
+    with contextlib.suppress(Exception):
+        _tel = getattr(agent, "_session_telemetry", None)
+        if _tel is not None:
+            _tel.record_tool_start(tool_call_id=tool_call_id, tool_name=function_name)
     display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
     if _tool_progress_enabled(agent):
         prefix = f"Tool {display_index}" if display_index is not None else "Tool"
@@ -1118,6 +1122,15 @@ def _commit_tool_result(
     pre-persist content for UI previews) or ``None`` when the flush failed (stop the batch).
     """
     function_name, function_args, tool_call_id, effective_task_id = ref.name, ref.args, ref.call_id, ref.task_id
+    with contextlib.suppress(Exception):
+        _tel = getattr(agent, "_session_telemetry", None)
+        if _tel is not None:
+            _tel.record_tool_end(
+                tool_call_id=tool_call_id,
+                tool_name=function_name,
+                status="interrupted" if blocked else ("error" if is_error else "ok"),
+                is_error=bool(is_error),
+            )
     from hermes_cli.observability.shared_metrics_harness import observe_tool_outcome
 
     observe_tool_outcome(agent, function_name, is_error)

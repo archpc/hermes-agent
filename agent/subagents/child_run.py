@@ -456,6 +456,12 @@ def _register_child(
         "owner_transport": owner_transport,
         "owner_session_record": owner_session_record,
     })
+    try:
+        _ptel = getattr(parent_agent, "_session_telemetry", None)
+        if _ptel is not None:
+            _ptel.record_child_start(_subagent_id)
+    except Exception:
+        pass
     return _subagent_id
 
 def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str]):
@@ -639,6 +645,96 @@ def _build_tool_trace(messages: Any) -> list[dict[str, Any]]:
                 tool_trace[-1].update(result_meta)  # no tool_call_id: pair with the latest call
     return tool_trace
 
+def _record_child_telemetry_end(child: Any, entry: dict[str, Any]) -> None:
+    """Close the parent's child interval/usage record for *child* (fail-open)."""
+    try:
+        child_tel = getattr(child, "_session_telemetry", None)
+        if child_tel is None:
+            return
+        parent_tel = getattr(child_tel, "_parent_tel", None)
+        subagent_id = getattr(child_tel, "_parent_subagent_id", None)
+        if parent_tel is None or not subagent_id:
+            return
+        first_llm = None
+        try:
+            first_llm = child_tel.first_request_start_mono()
+        except Exception:
+            first_llm = None
+        if first_llm is not None:
+            parent_tel.record_child_first_llm(subagent_id, first_llm_mono=first_llm)
+        raw_tokens = entry.get("tokens") if isinstance(entry.get("tokens"), dict) else {}
+        input_tokens = _num(raw_tokens.get("input"))
+        output_tokens = _num(raw_tokens.get("output"))
+        # ``entry["tokens"]["input"]`` is the TOTAL prompt (uncached + cache read/write), so it
+        # must not become ``uncached_input_tokens``.  The child agent keeps the canonical split
+        # in its cumulative counters; read those when present (older/mock children fall back).
+        _missing = object()
+
+        def _counter(name: str) -> Any:
+            try:
+                return getattr(child, name, _missing)
+            except Exception:
+                return _missing
+
+        uncached_counter = _counter("session_input_tokens")
+        if uncached_counter is _missing or uncached_counter is None:
+            uncached_tokens = input_tokens
+            cache_read_tokens = 0
+            cache_write_tokens = 0
+            split_output = output_tokens
+            reasoning_tokens = None
+        else:
+            uncached_tokens = _num(uncached_counter)
+            cache_read_tokens = _num(_counter("session_cache_read_tokens"))
+            cache_write_tokens = _num(_counter("session_cache_write_tokens"))
+            output_counter = _counter("session_output_tokens")
+            split_output = output_tokens if output_counter is _missing else _num(output_counter)
+            reasoning_counter = _counter("session_reasoning_tokens")
+            reasoning_tokens = (
+                None if reasoning_counter is _missing else _num(reasoning_counter)
+            )
+        api_calls = _num(entry.get("api_calls"))
+        raw_trace = entry.get("tool_trace")
+        tool_trace = raw_trace if isinstance(raw_trace, list) else []
+        cost = entry.get("_child_cost_usd")
+        try:
+            cost_value = float(cost) if cost is not None else None
+        except (TypeError, ValueError):
+            cost_value = None
+        cost_status = entry.get("cost_status") or "unknown"
+        parent_tel.record_child_end(
+            subagent_id,
+            status=str(entry.get("status") or "completed"),
+            api_calls=api_calls,
+            tool_calls=len(tool_trace),
+            tokens={
+                "uncached_input_tokens": uncached_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_write_tokens": cache_write_tokens,
+                "output_tokens": split_output,
+                "reasoning_tokens": reasoning_tokens,
+                "available": bool(
+                    api_calls
+                    or uncached_tokens
+                    or cache_read_tokens
+                    or cache_write_tokens
+                    or split_output
+                    or reasoning_tokens
+                ),
+            },
+            estimated_cost_usd=(
+                cost_value if cost_value and cost_status != "actual" else None
+            ),
+            actual_cost_usd=(cost_value if cost_value is not None and cost_status == "actual" else None),
+            cost_status=cost_status,
+            error=entry.get("error"),
+            exit_reason=entry.get("exit_reason"),
+            truncated=bool(entry.get("truncated")),
+        )
+    except Exception:
+        pass
+
+
 def _build_result_entry(
     child: Any, result: dict[str, Any], task_index: int, duration: float, schema: _SchemaOutcome,
 ) -> dict[str, Any]:
@@ -750,6 +846,7 @@ def _build_result_entry(
         entry["missed_steer"] = _missed_steer
         _miss_note = ("[steer did not land — the subagent finished before it could " f"be delivered: {_missed_steer}]")
         entry["summary"] = f"{summary}\n\n{_miss_note}" if summary else _miss_note
+    _record_child_telemetry_end(child, entry)
     return entry
 
 

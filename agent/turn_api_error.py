@@ -63,6 +63,26 @@ def handle_api_error(
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
     preflight re-runs against the fallback's context window (#84733)."""
     _provider_overflow_recovery_pending = False
+    try:
+        _tel = getattr(agent, "_session_telemetry", None)
+        _err = api_error
+        if _tel is not None and _err is not None:
+            _ename = type(_err).__name__
+            _etext = f"{_ename} {_err}".lower()
+            _ekind = (
+                "cancellation" if _ename in ("KeyboardInterrupt", "InterruptedError", "CancelledError")
+                else "timeout" if _ename in ("TimeoutError",) or "timeout" in _etext or "timed out" in _etext
+                else "error"
+            )
+            _tel.note_stream_event(
+                _ekind,
+                request_id=getattr(agent, "_session_telemetry_active_request_id", None),
+                message=f"{_ename}: {api_error}",
+                reason="api_error",
+                http_status=getattr(api_error, "status_code", None),
+            )
+    except Exception:
+        pass
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
         return ApiErrorVerdict(

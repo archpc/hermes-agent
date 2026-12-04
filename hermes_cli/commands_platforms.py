@@ -411,6 +411,9 @@ _SLACK_RESERVED_COMMANDS = frozenset({
 _SLACK_VIA_HERMES_ONLY = frozenset({
     "billing", "moa", "debug", "init", "version", "diff", "update",
     "refine", "review", "pause", "whoami", "platforms", "insights", "login",
+    # CLI-first telemetry read-outs (long, multi-line tables read in a terminal); Slack's
+    # 50-slash cap keeps the interactive surfaces instead. `/hermes stats` reaches them.
+    "stats", "tokens",
     # Recovery-only, after a restart lost a turn: `/hermes discard` reaches it.
     "discard",
     # One-time answer to the low-disk prompt; `/hermes autoprune on` reaches it.

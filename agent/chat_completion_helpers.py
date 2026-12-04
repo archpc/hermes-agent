@@ -516,6 +516,30 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
     return anthropic_kwargs
 
 
+def _delta_has_content(chunk: Any) -> bool:
+    """True when a chat chunk carries generated content, reasoning, or a tool call.
+
+    TTFC counts the first response chunk; TTFT counts the first chunk that is
+    actually generated output (text, reasoning, refusal, or tool-call delta).
+    """
+    try:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            return False
+        for choice in choices:
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+            for attr in ("content", "reasoning_content", "reasoning", "refusal", "function_call"):
+                if getattr(delta, attr, None):
+                    return True
+            if getattr(delta, "tool_calls", None):
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _estimate_chunk_bytes(chunk: Any) -> int:
     """Cheap per-chunk size estimate for the stream diagnostic counters: delta
     string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
@@ -2659,6 +2683,10 @@ class _StreamingCall(StreamingWaitMonitor):
         self._writer_token = self._attempt_request_client = self._attempt_stream_response = None
         # The route ``api_kwargs`` was assembled for; a retry must not replay it on another one.
         self._request_route = self._live_route()
+        # Live telemetry binding for this provider request (None when the caller
+        # did not open one; every hook below is fail-open).
+        self._telemetry = getattr(agent, "_session_telemetry", None)
+        self._telemetry_request_id = getattr(agent, "_session_telemetry_active_request_id", None)
 
     # ── shared small helpers ────────────────────────────────────────────
 
@@ -2793,9 +2821,33 @@ class _StreamingCall(StreamingWaitMonitor):
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
+    def _note_chunk_telemetry(self, chunk: Any, *, is_progress: bool = False) -> None:
+        """Record one response chunk for TTFC/TTFT/stall timing (fail-open)."""
+        if self._telemetry is None or not self._telemetry_request_id:
+            return
+        try:
+            self._telemetry.note_chunk(
+                self._telemetry_request_id,
+                mono=time.monotonic(),
+                is_progress=is_progress,
+                has_content=_delta_has_content(chunk),
+            )
+        except Exception:
+            pass
+
+    def _note_event_telemetry(self, kind: str, **kwargs: Any) -> None:
+        """Record a retry/reconnect/stall/timeout/cancel/partial event (fail-open)."""
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry.note_stream_event(kind, request_id=self._telemetry_request_id, **kwargs)
+        except Exception:
+            pass
+
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
         """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
         progress = prompt_progress(chunk) if llamacpp else None
+        self._note_chunk_telemetry(chunk, is_progress=progress is not None)
         if progress is None:
             self._count_chunk(diag, chunk)
             return False
@@ -3353,6 +3405,19 @@ class _StreamingCall(StreamingWaitMonitor):
             for event in stream:
                 saw_stream_event = True
                 self._count_chunk(_diag, event)
+                with contextlib.suppress(Exception):
+                    if self._telemetry is not None and self._telemetry_request_id:
+                        _etype = getattr(event, "type", None)
+                        _edelta = getattr(event, "delta", None)
+                        _has_content = bool(
+                            (_etype == "content_block_start"
+                             and getattr(getattr(event, "content_block", None), "type", None) == "tool_use")
+                            or (_etype == "content_block_delta"
+                                and getattr(_edelta, "type", None) in ("text_delta", "thinking_delta"))
+                        )
+                        self._telemetry.note_chunk(
+                            self._telemetry_request_id, mono=time.monotonic(), has_content=_has_content,
+                        )
                 if self.agent._interrupt_requested:
                     break
                 event_type = getattr(event, "type", None)
@@ -3436,8 +3501,17 @@ class _StreamingCall(StreamingWaitMonitor):
         # Exponential backoff between stream-level reconnects (back-to-back retries
         # hammer a provider that just dropped us). Interruptible: /stop exits at once.
         from agent.retry_utils import jittered_backoff
-        _wait_stream_retry_backoff(
-            self.agent, jittered_backoff(attempt + 1, base_delay=1.0, max_delay=4.0, jitter_ratio=0.0))
+        _backoff_s = jittered_backoff(attempt + 1, base_delay=1.0, max_delay=4.0, jitter_ratio=0.0)
+        with contextlib.suppress(Exception):
+            if self._telemetry is not None:
+                self._telemetry.note_backoff(_backoff_s, reason=reason)
+        self._note_event_telemetry(
+            "reconnect",
+            message=f"reconnecting after {type(e).__name__}",
+            reason=reason,
+            reconnect=True,
+        )
+        _wait_stream_retry_backoff(self.agent, _backoff_s)
         # The backoff is not the dead attempt's silence: restart the stale clock so the
         # stale monitor cannot kill (and strike) a stream that has not reopened yet.
         self.last_chunk_time["t"] = time.time()
@@ -3567,6 +3641,13 @@ class _StreamingCall(StreamingWaitMonitor):
             if self._unmask_server_error_with_nonstreaming(e):
                 return False
         # Propagate to the main retry loop (credential rotation, fallback, backoff).
+        self._note_event_telemetry(
+            "timeout" if _is_timeout else "error",
+            message=f"{type(e).__name__}: {e}",
+            reason="stream_error",
+            http_status=getattr(e, "status_code", None),
+            duration_s=None,
+        )
         self.result["error"] = e
         return False
 
@@ -3758,6 +3839,12 @@ class _StreamingCall(StreamingWaitMonitor):
             self.clients.close_once("stale_stream_kill")
         self._shutdown_stale_attempt_socket(_killed_response)
         self._count_stale_attempt()
+        self._note_event_telemetry(
+            "stall",
+            message=f"stream stale for {elapsed:.0f}s (threshold {self._stream_stale_timeout:.0f}s)",
+            reason="stale_stream_kill",
+            duration_s=elapsed,
+        )
         self._rearm_or_abandon_after_kill(elapsed)
 
     def _abort_for_interrupt(self, stale_elapsed: float) -> None:
@@ -3785,6 +3872,12 @@ class _StreamingCall(StreamingWaitMonitor):
         if self.worker is not None:
             _join_worker_for_relay_teardown(self.worker, label="Streaming")
         self._monitor_interrupted["yes"] = True
+        self._note_event_telemetry(
+            "cancellation",
+            message="stream cancelled by user interrupt",
+            reason="interrupt",
+            duration_s=stale_elapsed,
+        )
 
     # ── orchestration ───────────────────────────────────────────────────
 
@@ -3811,6 +3904,12 @@ class _StreamingCall(StreamingWaitMonitor):
         response). A text-only death with 0 visible chars never gets here: the error
         handler reclassifies it as undelivered (#112419)."""
         _partial_text = (getattr(self.agent, "_current_streamed_assistant_text", "") or "").strip() or None
+        with contextlib.suppress(Exception):
+            if self._telemetry is not None and self._telemetry_request_id:
+                self._telemetry.mark_partial_stream(
+                    self._telemetry_request_id,
+                    message=f"partial stream after {len(_partial_text or '')} chars: {type(error).__name__}",
+                )
         _partial_names = list(self.result.get("partial_tool_names") or [])
         if _partial_names:
             # User-visible warning so the user and model both know what was attempted.

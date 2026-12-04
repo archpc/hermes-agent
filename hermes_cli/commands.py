@@ -16,6 +16,7 @@ from typing import Optional
 from utils import is_truthy_value
 from agent.i18n import t
 from hermes_constants import INDICATOR_STYLES
+from hermes_cli.stats_contract import STATS_SUBCOMMANDS
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +307,11 @@ COMMAND_REGISTRY: list[CommandDef] = [
                gateway_only=True, busy_policy="dispatch", desktop="messaging"),
     CommandDef("usage", "Show token usage and rate limits; `reset` redeems a banked Codex limit reset", "Info",
                args_hint="[reset [--force]]"),
+    CommandDef("stats", "Show session performance, latency, token, tool, model, and delegation telemetry", "Info",
+               args_hint="[last|tokens|tools|models|children|debug|json]", subcommands=STATS_SUBCOMMANDS,
+               busy_policy="dispatch"),
+    CommandDef("tokens", "Show detailed session token, context, cache, and cost accounting (alias for /stats tokens)",
+               "Info", busy_policy="dispatch"),
     CommandDef("login", "Sign in with a Nous account (keeps your connectors)", "Info",
                busy_policy="dispatch", desktop="settings"),
     CommandDef("billing", "Your Nous balance and plan; `topup` adds credits, `upgrade` changes your plan", "Info",

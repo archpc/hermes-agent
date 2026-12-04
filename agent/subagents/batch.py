@@ -134,6 +134,11 @@ def _release_unstarted_child(batch: _Batch, child: Any) -> None:
     """Teardown for a child whose run never started (``_run_single_child``'s finally never runs for it)."""
     from agent.subagents.resumable import release_unstarted
     release_unstarted(child)
+    try:
+        _idx = next((_i for _i, _t, _c in batch.children if _c is child), 0)
+        _telemetry_record_unstarted(batch, _idx, child, reason="stopped before it started")
+    except Exception:
+        pass
     _detach_child(batch.parent_agent, child)
     _close_child(child, "Failed to close a subagent that never started")
 
@@ -147,6 +152,65 @@ def _run_gated(batch: _Batch, gate: Any, honor_parent_interrupt: bool, i: int, t
         return entry
     _release_unstarted_child(batch, child)
     return _fabricated_entry(i, "interrupted", "Stopped while waiting for the batch's shared prompt cache", child)
+
+def _telemetry_for_parent(parent_agent: Any) -> Any:
+    """Parent's live recorder, created on demand (fail-open; ``None`` on error)."""
+    if parent_agent is None:
+        return None
+    try:
+        from agent.session_telemetry import get_or_create_telemetry
+
+        return get_or_create_telemetry(parent_agent)
+    except Exception:
+        return None
+
+
+def _telemetry_child_key(batch: _Batch, index: int, child: Any) -> Optional[str]:
+    sid = getattr(child, "_subagent_id", None)
+    if isinstance(sid, str) and sid:
+        return sid
+    base = batch.live_deleg_id or batch.unit_id or "batch"
+    return f"{base}:{index}"
+
+
+def _telemetry_record_dispatch(batch: _Batch, index: int, child: Any) -> None:
+    """Stamp the child's dispatch time on the parent's recorder (fail-open)."""
+    try:
+        parent_tel = _telemetry_for_parent(batch.parent_agent)
+        if parent_tel is None or child is None:
+            return
+        key = _telemetry_child_key(batch, index, child)
+        if not key:
+            return
+        role = getattr(child, "_delegate_role", None) or batch.top_role or ""
+        parent_tel.record_child_dispatch(
+            subagent_id=key,
+            child_session_id=str(getattr(child, "session_id", "") or ""),
+            parent_session_id=str(getattr(batch.parent_agent, "session_id", "") or ""),
+            batch_id=batch.live_deleg_id,
+            task_index=index,
+            role=str(role),
+            depth=int(getattr(child, "_delegate_depth", 1) or 1),
+            model=str(getattr(child, "model", None) or ""),
+            provider=str(getattr(child, "provider", None) or ""),
+        )
+        child_tel = _telemetry_for_parent(child)
+        if child_tel is not None:
+            child_tel.link_parent(parent_tel, key)
+    except Exception:
+        pass
+
+
+def _telemetry_record_unstarted(batch: _Batch, index: int, child: Any, reason: str = "never started") -> None:
+    try:
+        parent_tel = _telemetry_for_parent(batch.parent_agent)
+        key = _telemetry_child_key(batch, index, child) if child is not None else None
+        if parent_tel is None or not key:
+            return
+        parent_tel.record_child_end(key, status="interrupted", error=reason)
+    except Exception:
+        pass
+
 
 def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interrupt: bool) -> None:
     """Run the batch's children in parallel, appending entries to ``results`` (sorted by task_index on return, one
@@ -185,6 +249,8 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
         from agent.subagents.prefix_gate import PrefixCacheGate
         gate = PrefixCacheGate.for_children(batch.children, _get_prefix_stagger_seconds())
         run = batch.run_child if gate is None else partial(_run_gated, batch, gate, honor_parent_interrupt)
+        for _i, _t, _child in batch.children:
+            _telemetry_record_dispatch(batch, _i, _child)
         futures = {executor.submit(contextvars.copy_context().run, run, i, t, child): i for i, t, child in batch.children}
         pending = set(futures)
         while pending:
@@ -227,6 +293,8 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
     from agent.subagents.live_log import update_manifest_statuses
     results: list = []
     if len(batch.children) == 1:
+        _one_index, _one_task, _one_child = batch.children[0]
+        _telemetry_record_dispatch(batch, _one_index, _one_child)
         results.append(batch.run_child(*batch.children[0]))
         # A one-child unit has no join to wait on, but everything after the child returns — host-owned finalize,
         # transcript, manifest, then the durable write — is still owner-lifetime: record before any of it (#116000).
