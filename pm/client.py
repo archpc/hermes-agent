@@ -5,9 +5,11 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import contextvars
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 
@@ -475,19 +477,248 @@ def ensure_python_tool(
     }))
 
 
+_CURRENCY_CACHE_SCHEMA = 2
+_PLUGIN_WALK_IGNORE_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+})
+_PLUGIN_WALK_MAX_ENTRIES = 2000
+
+
+def _stat_token(path: Path) -> list[int | str | None] | None:
+    try:
+        lst = path.lstat()
+    except OSError:
+        return None
+    if os.path.islink(path):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = None
+        try:
+            st = path.stat()
+            return [lst.st_mtime_ns, lst.st_size, lst.st_ino, target, st.st_mtime_ns, st.st_size, st.st_ino]
+        except OSError:
+            return [lst.st_mtime_ns, lst.st_size, lst.st_ino, target]
+    return [lst.st_mtime_ns, lst.st_size, lst.st_ino]
+
+
+def _plugin_manifest_paths(plugins_dir: Path) -> list[Path] | None:
+    """Return every plugin manifest and pyproject-member file affecting ``members_stamp``.
+
+    Returns ``None`` if a plugin tree exceeds ``_PLUGIN_WALK_MAX_ENTRIES`` so the
+    caller bypasses the cache safely instead of spending boot time walking a huge tree.
+    """
+    try:
+        if not plugins_dir.is_dir():
+            return []
+        entries = sorted(plugins_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    watched: list[Path] = []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        watched.extend([
+            entry,
+            entry / "plugin.yaml",
+            entry / "plugin.yml",
+            entry / "plugin.json",
+            entry / "pyproject.toml",
+        ])
+        if (entry / "pyproject.toml").is_file():
+            for directory, dirs, files in os.walk(entry):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in _PLUGIN_WALK_IGNORE_DIRS and not d.endswith(".egg-info")
+                )
+                dpath = Path(directory)
+                if dpath != entry:
+                    watched.append(dpath)
+                for name in sorted(files):
+                    if name.endswith((".pyc", ".pyo")):
+                        continue
+                    watched.append(dpath / name)
+                    if len(watched) > _PLUGIN_WALK_MAX_ENTRIES:
+                        return None
+    return watched
+
+
+def _currency_cache_inputs(root: Path) -> dict | None:
+    from hermes_constants import get_hermes_home
+    from pm.environments import (
+        dependency_home_root,
+        install_state_dir,
+        runtime_facts_path,
+        selected_venv,
+    )
+
+    state_dir = install_state_dir(root)
+    if (state_dir / "source-completion-pending").exists():
+        return None
+    try:
+        from hermes_cli.update_lock import read_live_update
+
+        if read_live_update(install_root=root) is not None:
+            return None
+    except ImportError:
+        pass
+    try:
+        selected = selected_venv(root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    dep_home = dependency_home_root()
+    hermes_home = get_hermes_home()
+    dep_plugins = _plugin_manifest_paths(dep_home / "plugins")
+    root_plugins = _plugin_manifest_paths(root / "plugins")
+    if dep_plugins is None or root_plugins is None:
+        return None
+    watched: list[Path] = [
+        runtime_facts_path(root),
+        paths.facts_path(),
+        selected / "pyvenv.cfg",
+        selected / "bin" / "python",
+        selected / "bin" / "python3",
+        paths.lockfile_path(),
+        root / "uv.lock",
+        root / "pyproject.toml",
+        root / "setup.py",
+        root / "setup.cfg",
+        state_dir / "declined-extras.json",
+        root / "features.json",
+        dep_home / "config.yaml",
+        dep_home / "plugins",
+        *dep_plugins,
+        root / "plugins",
+        *root_plugins,
+    ]
+    if hermes_home != dep_home:
+        home_plugins = _plugin_manifest_paths(hermes_home / "plugins")
+        if home_plugins is None:
+            return None
+        watched.extend([
+            hermes_home / "config.yaml",
+            hermes_home / "plugins",
+            *home_plugins,
+        ])
+
+    stats: dict[str, list[int | str | None] | None] = {}
+    for p in watched:
+        key = str(p)
+        if key not in stats:
+            stats[key] = _stat_token(p)
+
+    return {
+        "schema": _CURRENCY_CACHE_SCHEMA,
+        "project_root": str(root),
+        "selected_venv": str(selected),
+        "stats": stats,
+    }
+
+
+def _currency_cache_path(root: Path) -> Path:
+    from pm.environments import install_state_dir
+
+    return install_state_dir(root) / "currency-cache.json"
+
+
+def _read_currency_cache(cache_path: Path, expected: dict) -> bool:
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cached, dict):
+        return False
+    return (
+        cached.get("schema") == _CURRENCY_CACHE_SCHEMA
+        and cached.get("verdict") is True
+        and cached.get("project_root") == expected["project_root"]
+        and cached.get("selected_venv") == expected["selected_venv"]
+        and cached.get("stats") == expected["stats"]
+    )
+
+
+def _write_currency_cache(cache_path: Path, payload: dict) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".currency-cache.", suffix=".tmp", dir=str(cache_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({**payload, "verdict": True}, handle, separators=(",", ":"))
+            os.replace(tmp_name, cache_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def _invalidate_currency_cache(cache_path: Path) -> None:
+    try:
+        cache_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _currency_cache_bypassed() -> bool:
+    if os.environ.get("HERMES_PM_BYPASS_CURRENCY_CACHE", "").lower() in ("1", "true", "yes"):
+        return True
+    from pm.environments import named_install_state_dir
+    if named_install_state_dir() is not None:
+        return True
+    from pm.nix_admission import nix_package
+    if nix_package() is not None:
+        return True
+    from hermes_cli import config_backend
+    if os.environ.get(config_backend.BACKEND_ENV, "").strip().lower() not in ("", "file"):
+        return True
+    return False
+
+
 def venv_is_current(*, extras: list[str] | None = None, plugins: Members | Candidates | None = None,
                     project_root: Path | None = None) -> bool:
     """Check through a ready PM, never bootstrap dependencies for a probe."""
     if is_runtime() and (project_root is None or Path(project_root).resolve() == paths.repo_root().resolve()):
         from pm.install import venv_is_current as direct
         return direct(extras=extras, plugins=plugins, project_root=project_root)
+
+    can_cache = extras is None and plugins is None and not _currency_cache_bypassed()
+    root = (paths.repo_root() if project_root is None else Path(project_root)).resolve()
+    pre_inputs = _currency_cache_inputs(root) if can_cache else None
+    cache_path = _currency_cache_path(root) if can_cache else None
+    if pre_inputs is not None and cache_path is not None and _read_currency_cache(cache_path, pre_inputs):
+        return True
+
     try:
-        return bool(_request("venv_is_current", {"extras": extras, "plugins": plugin_inputs.encode(plugins)},
-                             project_root=project_root))
+        current = bool(_request("venv_is_current", {"extras": extras, "plugins": plugin_inputs.encode(plugins)},
+                                project_root=project_root))
     except InstallError as exc:
         if exc.package == "pm-runtime":
+            if cache_path is not None:
+                _invalidate_currency_cache(cache_path)
             return False  # Without its checker, currency cannot be established.
         raise
+
+    if cache_path is not None:
+        if current and pre_inputs is not None:
+            post_inputs = _currency_cache_inputs(root)
+            if post_inputs == pre_inputs:
+                _write_currency_cache(cache_path, pre_inputs)
+        elif not current:
+            _invalidate_currency_cache(cache_path)
+    return current
 
 
 def check_project_lock(source: Path, *, python: Path | None = None, cache: Path | None = None,
