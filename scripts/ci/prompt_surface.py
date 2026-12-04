@@ -152,7 +152,78 @@ def _enabled_toolsets(platform: str) -> list[str]:
     return sorted(_get_platform_tools(load_config(), platform))
 
 
+def _real_user_homes() -> set[Path]:
+    """Real OS user home directories, independent of HOME env overrides."""
+    homes: set[Path] = set()
+    try:
+        import pwd
+
+        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+    except Exception:
+        pass
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        homes.add(Path(userprofile).expanduser().resolve())
+    return homes
+
+
+def _is_within_production_hermes(hermes_home: Path, prod_hermes: Path) -> bool:
+    if hermes_home == prod_hermes:
+        return True
+    if not hermes_home.is_relative_to(prod_hermes):
+        return False
+    # Allow TemporaryDirectory() under <prod_hermes>/cache/scratch when TMPDIR points there.
+    return not hermes_home.is_relative_to(prod_hermes / "cache" / "scratch")
+
+
+def _require_isolated_render_env() -> tuple[Path, Path]:
+    """Fail closed before mutating anything unless HERMES_HOME and HOME are isolated."""
+    raw_hermes = os.environ.get("HERMES_HOME", "").strip()
+    if not raw_hermes:
+        raise RuntimeError(
+            "Refusing to run mutating prompt_surface helper without an explicit isolated HERMES_HOME."
+        )
+    raw_home = os.environ.get("HOME", "").strip()
+    if not raw_home:
+        raise RuntimeError(
+            "Refusing to run mutating prompt_surface helper without an explicit isolated HOME."
+        )
+    hermes_home = Path(raw_hermes).expanduser().resolve()
+    home = Path(raw_home).expanduser().resolve()
+
+    for real_home in _real_user_homes():
+        if home == real_home:
+            raise RuntimeError(
+                f"Refusing to run mutating prompt_surface helper with production HOME ({home})."
+            )
+        if _is_within_production_hermes(hermes_home, real_home / ".hermes"):
+            raise RuntimeError(
+                f"Refusing to run mutating prompt_surface helper with production HERMES_HOME ({hermes_home})."
+            )
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        win_prod = Path(local_app_data).expanduser().resolve() / "hermes"
+        if _is_within_production_hermes(hermes_home, win_prod):
+            raise RuntimeError(
+                f"Refusing to run mutating prompt_surface helper with production HERMES_HOME ({hermes_home})."
+            )
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from hermes_constants import get_hermes_home
+
+    resolved_hermes = get_hermes_home().resolve()
+    if resolved_hermes != hermes_home:
+        raise RuntimeError(
+            f"Refusing to run mutating prompt_surface helper: get_hermes_home() ({resolved_hermes}) "
+            f"does not match HERMES_HOME ({hermes_home})."
+        )
+    return home, hermes_home
+
+
 def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[dict[str, str], dict]:
+    _require_isolated_render_env()
     from hermes_cli.config import load_config, save_config
     from agent.system_prompt import build_system_prompt_parts
     from run_agent import AIAgent
@@ -173,7 +244,7 @@ def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[
 
 
 def _render_child(out: Path) -> int:
-    home = Path(os.environ["HOME"]).resolve()
+    home, _ = _require_isolated_render_env()
     (home / "plain").mkdir(parents=True, exist_ok=True)
     (home / "code").mkdir(parents=True, exist_ok=True)
     (home / "code" / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")

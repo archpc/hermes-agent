@@ -51,7 +51,9 @@ just test tests/agent/test_foo.py -k test_x             # same runner; refuses t
   asserting about `package.json`, `pnpm-lock.yaml`, `tsconfig.json`, or `.ts/.tsx/.js/
   .mjs/.cjs` sources will not run on a JS-only PR (green on PR, red on `main` where the
   classifier fails open). Such tests belong in the vitest suite, not `tests/*.py`.
-- **Tests must not write to `~/.hermes/`.** The autouse `_isolate_hermes_home` fixture in
+- **Tests must not write to `~/.hermes/`.** Git worktree isolation is not runtime-state isolation:
+  a separate git worktree still shares `~/.hermes` and `$HOME` unless `HERMES_HOME` (and `HOME`
+  when helpers write to `$HOME`) are explicitly isolated. The autouse `_isolate_hermes_home` fixture in
   `tests/conftest.py` redirects `HERMES_HOME`; never hardcode `~/.hermes/` in tests. Profile
   tests also mock `Path.home()` so `_get_profiles_root()` / `_get_default_hermes_home()` stay
   in the temp dir (pattern: `tests/hermes_cli/test_profiles.py`):
