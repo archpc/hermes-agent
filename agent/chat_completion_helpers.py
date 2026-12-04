@@ -467,6 +467,7 @@ def _provider_preferences_for_agent(agent) -> dict[str, Any]:
         "sort": agent.provider_sort, "require_parameters": agent.provider_require_parameters,
         "data_collection": agent.provider_data_collection}
     per_model = {}
+    _pr = None
     with contextlib.suppress(Exception):
         from hermes_cli.config import load_config_readonly
         from hermes_constants import resolve_per_model_provider_routing
@@ -475,7 +476,17 @@ def _provider_preferences_for_agent(agent) -> dict[str, Any]:
     merged = {**flat, **{k: v for k, v in per_model.items() if k in flat}}
     merged["sort"] = _validated_openrouter_provider_sort(merged["sort"])
     merged["require_parameters"] = True if merged["require_parameters"] else None
-    return {key: value for key, value in merged.items() if value}
+    effective = {key: value for key, value in merged.items() if value}
+    # Global exclusions are a floor: a per-model overlay (or a constructor value) may add
+    # exclusions but must never erase ``provider_routing.ignore``. Applied here so the
+    # legacy transport path, which never reaches the OpenRouter profile, is covered too.
+    try:
+        from hermes_constants import apply_provider_routing_exclusions, provider_routing_exclusions
+        effective = apply_provider_routing_exclusions(
+            effective, provider_routing_exclusions({"provider_routing": _pr if isinstance(_pr, dict) else {}}))
+    except Exception:
+        logger.debug("global provider exclusion floor unavailable", exc_info=True)
+    return effective
 
 
 def _prompt_cache_scope_for_agent(agent) -> str | None:

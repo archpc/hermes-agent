@@ -694,6 +694,19 @@ DEFAULT_CONFIG = {
     # stronger/pricier coders, 0.65 = mid-tier, "" = let OpenRouter pick the strongest. Docs:
     # openrouter.ai/docs/guides/routing/routers/pareto-router
     "openrouter": {"response_cache": True, "response_cache_ttl": 300, "min_coding_score": 0.65},
+    # provider_routing: OpenRouter upstream preferences (only/ignore/order/sort/
+    # require_parameters/data_collection, plus a per-model `models` overlay). `ignore` is a
+    # floor: it applies to agent AND auxiliary calls and cannot be overridden per model or
+    # per request. Empty values are inert.
+    "provider_routing": {
+        "only": [],
+        "ignore": [],
+        "order": [],
+        "sort": "",
+        "require_parameters": False,
+        "data_collection": None,
+        "models": {},
+    },
     "bedrock": {  # AWS Bedrock; only used when model.provider is "bedrock".
         "region": "",  # empty = AWS_REGION env var → us-east-1
         "discovery": {

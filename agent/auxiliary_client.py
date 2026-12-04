@@ -6466,6 +6466,63 @@ def _merge_aux_extra_body(
     return merged_extra
 
 
+_OPENROUTER_AUX_SORT_VALUES = {"throughput", "latency", "price"}
+
+
+def _aux_provider_preferences(provider: str, model: str, cfg: Optional[dict] = None,
+                              caller: Optional[dict] = None) -> dict:
+    """OpenRouter ``provider`` object for auxiliary calls.
+
+    The agent transport builds this object in
+    ``chat_completion_helpers._provider_preferences_for_agent``; auxiliary calls take a
+    separate path and previously sent no provider object at all, so OpenRouter picked any
+    upstream regardless of ``provider_routing`` (an ``ignore`` entry did not apply). Mirrors
+    the agent semantics: flat ``provider_routing`` values overlaid by
+    ``provider_routing.models.<id>`` for the model in play, then *caller* (an explicit
+    per-request object) on top.
+
+    Whatever the source, the global ``provider_routing.ignore`` list is applied last as a
+    floor, so no per-model entry or caller object can select an excluded upstream.
+    """
+    if str(provider or "").strip().lower() != "openrouter":
+        return {}
+    from hermes_constants import apply_provider_routing_exclusions, provider_routing_exclusions
+    exclusions: list[str] = []
+    prefs: dict[str, Any] = {}
+    try:
+        if cfg is None:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly() or {}
+        exclusions = provider_routing_exclusions(cfg)
+        pr = cfg.get("provider_routing") if isinstance(cfg, dict) else None
+        if isinstance(pr, dict):
+            flat = {k: pr.get(k) for k in ("only", "ignore", "order", "sort", "require_parameters", "data_collection")}
+            per_model: dict = {}
+            if model:
+                from hermes_constants import resolve_per_model_provider_routing
+                per_model = resolve_per_model_provider_routing(model, pr.get("models"))
+            merged = {**flat, **{k: v for k, v in per_model.items() if k in flat}}
+            for key in ("only", "ignore", "order"):
+                vals = merged.get(key)
+                if isinstance(vals, (list, tuple)):
+                    clean = [str(v).strip() for v in vals if str(v or "").strip()]
+                    if clean:
+                        prefs[key] = clean
+            sort_value = merged.get("sort")
+            if isinstance(sort_value, str) and sort_value.strip().lower() in _OPENROUTER_AUX_SORT_VALUES:
+                prefs["sort"] = sort_value.strip().lower()
+            if merged.get("require_parameters"):
+                prefs["require_parameters"] = True
+            data_collection = merged.get("data_collection")
+            if isinstance(data_collection, str) and data_collection.strip().lower() in {"allow", "deny"}:
+                prefs["data_collection"] = data_collection.strip().lower()
+    except Exception:
+        logger.debug("aux provider routing lookup failed", exc_info=True)
+    if isinstance(caller, dict) and caller:
+        prefs = {**prefs, **caller}
+    return apply_provider_routing_exclusions(prefs, exclusions)
+
+
 def _build_call_kwargs(
     provider: str, model: str, messages: list, temperature: Optional[float] = None,
     max_tokens: Optional[int] = None, tools: Optional[list] = None, timeout: float = 30.0,
@@ -6478,6 +6535,9 @@ def _build_call_kwargs(
     ``_CodexCompletionsAdapter.create``'s ``**kwargs`` catch-all); callers must only pass it
     when the resolved client is a ``CodexAuxiliaryClient`` — real SDK clients don't accept it."""
     kwargs: dict[str, Any] = {"model": model, "messages": messages, "timeout": timeout}
+    # Captured before any merge: a caller's explicit provider object must survive the
+    # provider-profile projection below, then be floored with the global exclusions.
+    _caller_provider = extra_body.get("provider") if isinstance(extra_body, dict) else None
     if no_progress_timeout is not None:
         kwargs["no_progress_timeout"] = no_progress_timeout
     effective_base = base_url or (_current_custom_base_url() if provider == "custom" else "")
@@ -6516,6 +6576,15 @@ def _build_call_kwargs(
     projection = _project_provider_profile(provider, provider_norm, model, effective_base, reasoning_config, data_use_requirement(messages))
     kwargs.update(projection.top_level)
     merged_extra = _merge_aux_extra_body(extra_body, projection, reasoning_config, provider_norm)
+    # OpenRouter honours a ``provider`` routing object per request; without one it picks any
+    # upstream, which silently defeats ``provider_routing`` (only/ignore/order/sort) on every
+    # auxiliary slot — compression included. The global exclusions are a floor, so a
+    # caller-supplied object is floored too rather than trusted verbatim.
+    if isinstance(merged_extra, dict):
+        _aux_prefs = _aux_provider_preferences(
+            provider_norm, model, caller=_caller_provider if isinstance(_caller_provider, dict) else None)
+        if _aux_prefs:
+            merged_extra = {**merged_extra, "provider": _aux_prefs}
     if "response_format" in merged_extra:
         from agent.auxiliary_structured_output import without_unsupported_response_format
         merged_extra = without_unsupported_response_format(merged_extra, provider_norm, effective_base, model, task)

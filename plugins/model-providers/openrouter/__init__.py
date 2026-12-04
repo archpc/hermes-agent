@@ -12,6 +12,24 @@ from providers.base import ProviderProfile
 
 logger = logging.getLogger(__name__)
 
+
+def _apply_global_exclusions(prefs: Any) -> Any:
+    """Floor every OpenRouter provider object with the global exclusions.
+
+    ``provider_routing.ignore`` is a floor, not a default: a tier pin, a per-model
+    entry, or a caller-supplied object must not be able to select an excluded
+    upstream. Returns *prefs* untouched when no exclusions are configured.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_constants import apply_provider_routing_exclusions, provider_routing_exclusions
+        exclusions = provider_routing_exclusions(load_config_readonly())
+        if exclusions:
+            return apply_provider_routing_exclusions(prefs, exclusions)
+    except Exception:
+        logger.debug("global provider exclusions unavailable", exc_info=True)
+    return prefs
+
 _CACHE: list[str] | None = None
 
 # Legacy allowlist of Anthropic models that still accept an explicit "disable
@@ -136,6 +154,7 @@ class OpenRouterProfile(ProviderProfile):
         # merely keeps default routing off flex/fast and an explicit user ``only`` is the stronger intent.
         if pin and not (pin[0] == context.get("model") and (prefs or {}).get("only")):
             prefs = {**(prefs or {}), "only": list(pin[1])}
+        prefs = _apply_global_exclusions(prefs)
         if prefs:
             body["provider"] = prefs
         # Pareto Code router plugin is only meaningful for openrouter/pareto-code.

@@ -1305,6 +1305,59 @@ def resolve_per_model_reasoning_effort(model: str, overrides: dict | None) -> di
     return None
 
 
+def provider_routing_exclusions(cfg: Mapping | None) -> list[str]:
+    """Global OpenRouter provider exclusions: top-level ``provider_routing.ignore``.
+
+    Deliberately reads only the flat key. A per-model entry may add exclusions but must
+    never erase the global ones, so callers floor their merged preferences with this.
+    """
+    if not isinstance(cfg, Mapping):
+        return []
+    routing = cfg.get("provider_routing")
+    if not isinstance(routing, Mapping):
+        return []
+    raw = routing.get("ignore")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        slug = str(item or "").strip().lower()
+        if slug and slug not in out:
+            out.append(slug)
+    return out
+
+
+def apply_provider_routing_exclusions(prefs: Mapping | None, exclusions: list[str] | tuple[str, ...] | None) -> dict:
+    """Return *prefs* with the global exclusions enforced; never mutates the input.
+
+    ``provider_routing.ignore`` is a floor, not a default: it survives a per-model
+    override and a caller-supplied provider object. Blocked slugs are stripped from
+    ``only``/``order`` (which can select a provider just as directly) and unioned into
+    ``ignore``. With no exclusions the input is returned unchanged as a plain dict.
+    """
+    out = dict(prefs or {})
+    blocked = [str(e).strip().lower() for e in (exclusions or []) if str(e or "").strip()]
+    if not blocked:
+        return out
+    for key in ("only", "order"):
+        values = out.get(key)
+        if isinstance(values, (list, tuple)):
+            kept = [p for p in values if str(p or "").strip().lower() not in blocked]
+            if kept:
+                out[key] = kept
+            else:
+                out.pop(key, None)
+    ignore = [str(p).strip() for p in (out.get("ignore") or []) if str(p or "").strip()]
+    present = {p.lower() for p in ignore}
+    for slug in blocked:
+        if slug not in present:
+            ignore.append(slug)
+            present.add(slug)
+    if ignore:
+        out["ignore"] = ignore
+    return out
+
+
 def resolve_per_model_provider_routing(model: str, models: dict | None) -> dict:
     """``provider_routing.models.<id>`` entry for *model*, spelling-tolerant like
     ``reasoning_overrides``; ``{}`` when none matches. Only the keys a user sets per model
