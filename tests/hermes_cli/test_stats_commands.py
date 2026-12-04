@@ -918,11 +918,11 @@ class TestBusyInlineDispatch:
         assert cli._should_handle_stats_command_inline("/STATS TOKENS") is True
 
     def test_tui_inline_chain_includes_stats(self):
-        from hermes_cli.cli_tui_mixin import CLITuiMixin
+        from hermes_cli.cli_tui.inline_commands import _ROUTES
 
-        source = inspect.getsource(CLITuiMixin._tui_enter_inline_command)
-        assert "_should_handle_stats_command_inline" in source
-        assert "_should_handle_background_command_inline" in source
+        predicates = [pred for pred, _ in _ROUTES]
+        assert "_should_handle_stats_command_inline" in predicates
+        assert "_should_handle_background_command_inline" in predicates
 
 
 class TestReadOnlyGuarantees:
