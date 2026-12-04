@@ -17,7 +17,8 @@ PROCESS_SCHEMA = {
         "Completed results remain retrievable by session_id when resuming their owning conversation "
         "(up to 7 days, newest 64 results per profile; rolling output tail). "
         "poll: status + new output. log: full output, paged. wait: block "
-        "until exit or timeout (partial output on timeout). write vs "
+        "until exit or timeout (partial output on timeout). wait_any: block until the FIRST of "
+        "`session_ids` exits (use it instead of polling several running processes in a loop). write vs "
         "submit: submit appends Enter — use it to answer prompts; write "
         "sends raw bytes, no newline. close: EOF stdin. kill: terminate. "
         "handoff (subagents only): transfer a running process you started to your parent agent, which then "
@@ -29,11 +30,16 @@ PROCESS_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "poll", "log", "wait", "kill", "write", "submit", "close", "handoff"]
+                "enum": ["list", "poll", "log", "wait", "wait_any", "kill", "write", "submit", "close", "handoff"]
             },
             "session_id": {
                 "type": "string",
-                "description": "From terminal background output; any unique prefix works ('4dae' for proc_4dae56ca81f6). Required except for 'list'."
+                "description": "From terminal background output; any unique prefix works ('4dae' for proc_4dae56ca81f6). Required except for 'list' and 'wait_any'."
+            },
+            "session_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "For 'wait_any': the processes to wait on (ids or unique prefixes). Returns as soon as any one exits."
             },
             "data": {
                 "type": "string",
@@ -94,6 +100,17 @@ def _handle_process(args, **kw):
             return tool_error("session_id is required for handoff")
         from tools.process_registry_handoff import handoff_process
         return json.dumps(handoff_process(session_id, args, kw.get("task_id")), ensure_ascii=False)
+    if action == "wait_any":
+        wanted = args.get("session_ids")
+        if not isinstance(wanted, list) or not wanted:
+            wanted = [session_id] if session_id else []
+        if not wanted:
+            return tool_error("session_ids is required for wait_any")
+        # Ownership is checked per id inside wait_any (resolve_actionable), so a foreign or
+        # unknown id is refused with the same not_found shape as a miss.
+        result = process_registry.wait_any([str(sid) for sid in wanted],
+                                           timeout=args.get("timeout"), task_id=kw.get("task_id"))
+        return json.dumps(_redact_process_result(result), ensure_ascii=False)
     if action in _SESSION_ACTIONS:
         if not session_id:
             return tool_error(f"session_id is required for {action}")
@@ -105,7 +122,7 @@ def _handle_process(args, **kw):
         from tools.process_registry_wait_policy import apply_wait_poll_policy
         result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
-    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
+    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, wait_any, kill, write, submit, close, handoff")
 
 
 registry.register(

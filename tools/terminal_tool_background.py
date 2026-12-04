@@ -223,11 +223,14 @@ def spawn_background_process(
             result_data["notify_on_complete"] = True
             if completion_output_chars:
                 proc_session.completion_output_chars = int(completion_output_chars)
-            if proc_session.watcher_platform:
-                _register_completion_watcher(process_registry, proc_session, session_key)
             from agent.delegation_context import is_delegated_child_context
-            if is_delegated_child_context():
-                result_data["notify_on_complete"] = False
+            delegated = is_delegated_child_context()
+            # A delegated child owns its own turn loop and drains its completions intra-turn
+            # (ProcessRegistry.drain_owned_completions). It must NOT arm a gateway watcher: that
+            # delivers into the PARENT's conversation, as if the parent had started the process.
+            if proc_session.watcher_platform and not delegated:
+                _register_completion_watcher(process_registry, proc_session, session_key)
+            if delegated:
                 result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
             elif heartbeat_seconds:
                 # Heartbeats ride the same delivery path as the completion notice, so they are
@@ -247,10 +250,13 @@ def spawn_background_process(
 
 
 _SUBAGENT_NOTIFY_NOTE = (
-    "You are a subagent: this process's completion notice will NOT reach your parent, and the process is killed when "
-    "you finish. Before you finish, either wait for it (process_manage wait), kill it, or hand it to your parent with "
-    "process_manage(action='handoff', session_id=..., data='<purpose>') so the parent receives its completion. For CI "
-    "watchers prefer returning the fact (PR number, SHA) and letting the parent watch."
+    "You are a subagent: this process's completion is delivered to YOU, inside this turn — a "
+    "[IMPORTANT: ...] message appears right after your next tool result, so do NOT sleep or poll to "
+    "wait for it. Do other work, or block on several running commands at once with "
+    "process_manage(action='wait_any', session_ids=[...]). When you finish, the process is killed with "
+    "you unless you hand it to your parent with process_manage(action='handoff', session_id=..., "
+    "data='<purpose>') — only then does its completion reach the parent. For CI watchers prefer "
+    "returning the fact (PR number, SHA) and letting the parent watch."
 )
 
 _YIELDED_NOTE = (

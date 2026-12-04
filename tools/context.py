@@ -86,6 +86,11 @@ _interrupt_reasons: dict[int, str] = {}
 # Threads asked to YIELD: hand a long-running foreground command to the background
 # instead of killing it, so a mid-turn user message is not parked behind it.
 _yield_threads: set[int] = set()
+# Threads blocked in a foreground wait -> the ``threading.Event`` that must wake them. A wait
+# registers one event (and unregisters it in a ``finally:``); ``set_interrupt``/``request_yield``
+# signal every event registered for the target thread. The flag sets above stay authoritative —
+# events are only a doorbell, so a spurious wake can never be mistaken for a real interrupt.
+_wake_events: dict[int, set[threading.Event]] = {}
 _lock = threading.Lock()
 # Tool-worker tid a deadline worker acts for. ``run_bounded_sync`` runs its worker under
 # ``contextvars.copy_context()``, so a guard chain moved onto that worker still honours
@@ -97,7 +102,11 @@ acting_for_tid: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 
 def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | None = None) -> None:
     """Set or clear the interrupt for *thread_id* (default: current thread); ``reason`` is
-    an optional user-safe cause. Clearing also drops a pending yield request."""
+    an optional user-safe cause. Clearing also drops a pending yield request.
+
+    Setting wakes every waiter registered for that thread (``register_wake_event``) under the
+    same lock that publishes the flag, so a wait can neither miss an interrupt that landed
+    before it registered nor sleep through one that lands after."""
     tid = thread_id if thread_id is not None else threading.current_thread().ident
     with _lock:
         (_interrupted_threads.add if active else _interrupted_threads.discard)(tid)
@@ -107,12 +116,62 @@ def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | N
             _interrupt_reasons.pop(tid, None)
         if not active:
             _yield_threads.discard(tid)
+        waiters = tuple(_wake_events.get(tid, ())) if active and tid is not None else ()
         _snapshot = set(_interrupted_threads) if _DEBUG_INTERRUPT else None
+    for wake in waiters:
+        wake.set()
     if _DEBUG_INTERRUPT:
         _interrupt_trace.info(
             "[interrupt-debug] set_interrupt(active=%s, target_tid=%s) "
             "called_from_tid=%s current_set=%s",
             active, tid, threading.current_thread().ident, _snapshot)
+
+
+def _wake_target_tids(thread_id: int | None) -> set[int]:
+    """Thread ids a waiter is reachable through: the caller's own thread, the tool-worker tid a
+    deadline worker acts for (``acting_for_tid``), and any explicitly named *thread_id*. A wait
+    that moved onto a helper thread must still see ``/stop`` aimed at the tool thread."""
+    tids = {threading.current_thread().ident, acting_for_tid.get()}
+    if thread_id is not None:
+        tids.add(thread_id)
+    return {tid for tid in tids if tid is not None}
+
+
+def register_wake_event(event: threading.Event, thread_id: int | None = None) -> None:
+    """Have *event* set when this thread is interrupted or asked to yield.
+
+    Registration and the already-interrupted check happen under ``_lock``, the same lock
+    ``set_interrupt``/``request_yield`` take to publish their flags, so there is no window in
+    which a waiter is registered but an interrupt already set is missed (or vice versa).
+    Callers MUST ``unregister_wake_event`` in a ``finally:`` or the registration outlives the wait.
+    """
+    tids = _wake_target_tids(thread_id)
+    with _lock:
+        for tid in tids:
+            _wake_events.setdefault(tid, set()).add(event)
+        fire = any(tid in _interrupted_threads or tid in _yield_threads for tid in tids)
+    if fire:
+        event.set()
+
+
+def unregister_wake_event(event: threading.Event, thread_id: int | None = None) -> None:
+    """Drop *event* from every thread it was registered for (see ``register_wake_event``).
+
+    ``thread_id`` is accepted for symmetry with registration; the sweep covers every key so an
+    ``acting_for_tid`` that moved between register and unregister still cannot leak the event.
+    """
+    if thread_id is not None:
+        tids = _wake_target_tids(thread_id)
+    else:
+        tids = ()
+    with _lock:
+        for tid in (*tids, *_wake_events.keys()):
+            registered = _wake_events.get(tid)
+            if not registered:
+                continue
+            registered.discard(event)
+            if not registered:
+                _wake_events.pop(tid, None)
 
 
 def is_interrupted() -> bool:
@@ -136,9 +195,15 @@ def request_yield(thread_id: int) -> None:
     """Ask the tool running on *thread_id* to yield: a foreground terminal command hands
     its live process to the background registry and returns at once, so a user's mid-turn
     message (``redirect()`` during tool execution) is delivered instead of parked behind it.
-    The command itself is never killed; that is what ``set_interrupt`` is for."""
+    The command itself is never killed; that is what ``set_interrupt`` is for.
+
+    Wakes every waiter registered for *thread_id* under the same lock that publishes the
+    yield flag, so a wait already parked on that thread cannot miss the request."""
     with _lock:
         _yield_threads.add(thread_id)
+        waiters = tuple(_wake_events.get(thread_id, ())) if thread_id is not None else ()
+    for wake in waiters:
+        wake.set()
 
 
 def consume_yield(thread_id: int | None) -> bool:

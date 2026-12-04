@@ -1242,7 +1242,11 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
     """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
-    steer marker is never truncated/discarded when enforcement replaces a result."""
+    steer marker is never truncated/discarded when enforcement replaces a result.
+
+    A delegated child additionally receives its own background-process completions here: nothing
+    else drains them for a child (it has no gateway between-turn watcher), so this is the intra-turn
+    delivery that lets it stop polling."""
     if num_tools <= 0:
         return
     batch = messages[-num_tools:]
@@ -1253,6 +1257,49 @@ def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tool
     record_tool_batch(agent, batch, contents_before)
     release_replaced_skill_views(effective_task_id, batch, contents_before)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
+    _append_owned_process_completions(agent, messages, num_tools)
+
+
+def _append_owned_process_completions(agent, messages: list, num_tools: int) -> None:
+    """Persist a delegated child's own background-process completions as one user row.
+
+    A child runs its own turn loop: it never gets a gateway watcher (its notices must not land in
+    the parent's conversation) and nothing drains ``completion_queue`` between its turns, so
+    without this the only way to learn a long command exited is ``wait``/``sleep`` + ``poll``.
+    The drained notices are emitted exactly like a mid-turn steer — a standalone
+    ``role:"user"`` control frame appended after the newest tool result — so message alternation
+    stays legal (``assistant(tool_calls) → tool → user``), the row is persisted on the next flush,
+    and startswith-based machinery recognises it as Hermes scaffolding, not user words.
+    """
+    from agent.delegation_context import is_delegated_child_context
+    if not is_delegated_child_context():
+        return
+    if num_tools <= 0 or not messages:
+        return
+    owners = tuple(getattr(agent, "_process_owner_task_ids", ()) or ())
+    if not owners:
+        return
+    # Guard BEFORE draining so a skipped delivery never marks a completion consumed or drops it.
+    # Requiring the tail to end on a tool row also avoids appending a second consecutive
+    # role:"user" message when /steer already appended one on this batch; the unconsumed
+    # completion stays queued and delivers on the next tool batch.
+    tail = range(len(messages) - 1, max(len(messages) - num_tools - 1, -1), -1)
+    if not any(isinstance(messages[j], dict) and messages[j].get("role") == "tool" for j in tail):
+        return
+    if not (isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"):
+        return
+    from agent.completion_notices.rendering import format_owned_completions
+    from terminal_backends.process_registry import process_registry
+    events = process_registry.drain_owned_completions(owners)
+    if not events:
+        return
+    text = format_owned_completions(events)
+    if not text:
+        return
+    messages.append({"role": "user", "content": text})
+    logger.info(
+        "Delivered %d background-process completion(s) to delegated child after tool batch: %s",
+        len(events), ", ".join(str(evt.get("session_id")) for evt in events))
 
 
 def _tool_progress_enabled(agent) -> bool:

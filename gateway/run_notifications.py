@@ -73,6 +73,11 @@ _COMPLETION_INJECTION_RETRY_MAX_DELAY = 60
 # Drain retries of a refused watch event follow the same bounded-backoff policy, keyed to the
 # 2 s drain cadence instead of the watcher's check interval (#140899).
 _WATCH_INJECTION_RETRY_BASE_DELAY = 4.0
+# Process watcher parks on the session's completion signal; these bound the two cases that signal
+# cannot cover (a recovered host PID, a registry double with no listener API) and the floor of the
+# coalescing window in ``all`` mode.
+_WATCH_POLL_FALLBACK_SECONDS = 1.0
+_WATCH_MIN_PARK_SECONDS = 0.05
 
 
 def _refusal_retry_at(step: int) -> float:
@@ -1863,11 +1868,56 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         finally:
             live.discard(watcher["session_id"])
 
+    async def _await_process_exit(self, session, timeout: float | None) -> None:
+        """Park until *session* completes — no polling.
+
+        The session's completion listener is bridged onto an ``asyncio.Event`` with
+        ``loop.call_soon_threadsafe`` (the listener fires on the reader/tool thread, this runs on
+        the gateway loop), and the listener is removed in ``finally:`` so a cancelled or stopped
+        watcher leaves nothing behind. ``timeout`` bounds the park for callers that still need a
+        periodic wake (``all`` mode's output coalescing); ``None`` parks until the exit itself.
+
+        Two callers cannot be woken by the signal and keep a bounded recheck: a recovered
+        host-PID session (no pipe, no reader — only a recheck of the PID discovers the exit) and
+        an object that exposes no listener API at all (a registry double).
+        """
+        loop = asyncio.get_running_loop()
+        add = getattr(session, "add_completion_listener", None)
+        remove = getattr(session, "remove_completion_listener", None)
+        fallback = _WATCH_POLL_FALLBACK_SECONDS if timeout is None else min(timeout, _WATCH_POLL_FALLBACK_SECONDS)
+        if not callable(add) or not callable(remove):
+            await asyncio.sleep(fallback)
+            return
+        if getattr(session, "detached", False) and getattr(session, "pid_scope", "") == "host" \
+                and not getattr(session, "output_log", ""):
+            timeout = fallback
+        exit_evt = asyncio.Event()
+
+        def _on_complete() -> None:
+            try:
+                loop.call_soon_threadsafe(exit_evt.set)
+            except RuntimeError:
+                pass  # loop closed mid-shutdown: there is no watcher left to wake
+
+        add(_on_complete)
+        try:
+            if timeout is None:
+                await exit_evt.wait()
+                return
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(exit_evt.wait(), timeout=max(timeout, _WATCH_MIN_PARK_SECONDS))
+        finally:
+            remove(_on_complete)
+
     async def _watch_process(self, watcher: dict) -> None:
         """Poll a background process and push updates until it exits. Mode
         (``display.background_process_notifications``): concise (default one-liner; failures append
         the output tail) / all (running updates + final raw) / result (final raw) / error (final raw
-        if exit != 0) / off."""
+        if exit != 0) / off.
+
+        The wait itself is event-driven: every iteration that has nothing to deliver parks on the
+        process's completion signal (0 ms wake on exit) instead of a 5 s tick. Only ``all`` mode
+        keeps a timed park, and only to coalesce interim output at ``interval``."""
         from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import format_process_notification, should_surface_notification
         session_id = watcher["session_id"]
@@ -1880,27 +1930,35 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         logger.debug("Process watcher started: %s (every %ss, notify=%s, agent_notify=%s)",
                       session_id, interval, notify_mode, agent_notify)
         silent = notify_mode == "off" and not agent_notify
+        # Interim-output mode: the only caller that still wants a periodic wake.
+        streaming = notify_mode == "all" and not agent_notify
         last_output_len = 0
         completion_attempts = 0
         retry_interval = interval
         while True:
-            await asyncio.sleep(retry_interval)
             session = process_registry.get(session_id)
             if session is None:
+                break
+            completion_evt = getattr(session, "_completion_event", None)
+            if completion_evt is not None and completion_evt.is_set() and not session.exited:
+                # Finished without a collected exit (a pruned or PID-reused recovered entry): there
+                # is no status or output to deliver, and re-parking would only spin.
                 break
             surface = should_surface_notification({
                 "owner_task_id": getattr(session, "owner_task_id", ""),
                 "task_id": getattr(session, "task_id", ""),
             })
             if not surface:
-                # Recheck live ownership next tick: handoff retains notification intent.
+                # Recheck live ownership on the next wake: handoff retains notification intent.
                 if session.exited:
                     break
+                await self._await_process_exit(session, retry_interval if streaming else None)
                 continue
             if silent:
                 # Still wait for the process to exit so we can log it, but don't push any messages.
                 if session.exited:
                     break
+                await self._await_process_exit(session, retry_interval if streaming else None)
                 continue
             current_output_len = len(session.output_buffer)
             has_new_output = current_output_len > last_output_len
@@ -1935,6 +1993,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         retry_interval = jittered_backoff(
                             completion_attempts, base_delay=max(interval, 1) * 2,
                             max_delay=_COMPLETION_INJECTION_RETRY_MAX_DELAY, jitter_ratio=0.0)
+                        # The exit already happened: this is the retry backoff itself, not a poll.
+                        await asyncio.sleep(retry_interval)
                         continue
                     if (getattr(self, 'session_authority', None) is not None
                             and self._completion_delivery_identity(completion_evt) is not None):
@@ -1972,10 +2032,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         lambda: self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher),
                         platform=platform_name, diagnostic=session.exit_code not in {0, None})
                 break
-            elif has_new_output and notify_mode == "all" and not agent_notify:
+            if has_new_output and streaming:
                 # New output — deliver a status update (only in "all" mode; agent_notify watchers
                 # only care about completion).
                 await self._send_watcher_message(
                     platform_name, chat_id, thread_id, self._format_process_running_message(session), watcher,
                 )
+            # Park on the completion signal; only interim-output mode passes a window.
+            await self._await_process_exit(session, retry_interval if streaming else None)
         logger.debug("Process watcher ended%s: %s", " (silent)" if silent else "", session_id)

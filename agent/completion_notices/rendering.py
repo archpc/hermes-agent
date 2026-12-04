@@ -607,3 +607,22 @@ def format_process_notification(evt: dict) -> str | None:
     return (
         f"[IMPORTANT: Background process {_sid} {_completion_status(evt)} (exit code {_exit}{_signal}).\n"
         f"{attribution}Command: {_cmd}\nOutput:\n{_out}]")
+
+
+def format_owned_completions(events) -> str:
+    """The ``[IMPORTANT: …]`` text a delegated child reads for its own drained completions.
+
+    Same rendering the CLI/gateway drains use, grouped into one consolidated block so a fan-out
+    of finished commands costs one message instead of a wall of separate ones. Events come out of
+    ``drain_owned_completions`` already redacted (every queued completion is redacted at publish
+    time), so nothing here re-renders raw output.
+    """
+    texts = [text for text in (format_process_notification(evt) for evt in events or ()) if text]
+    if not texts:
+        return ""
+    if len(texts) == 1:
+        return texts[0]
+    header = (f"[IMPORTANT: {len(texts)} background processes completed. "
+              "Treat these results as one batch and give one consolidated response; "
+              "preserve failures and actionable results.]")
+    return "\n\n".join((header, *texts))

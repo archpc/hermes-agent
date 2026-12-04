@@ -540,7 +540,9 @@ async def test_agent_notify_refused_completion_backs_off_then_sends_plain_notice
     await runner._run_process_watcher({**_watcher_dict(), "check_interval": 5, "notify_on_complete": True})
 
     assert runner._enqueue_process_completion_notification.await_count == rn._MAX_COMPLETION_INJECTION_ATTEMPTS
-    assert sleeps == [5, 10, 20, 40, 60, 60, 60, 60]
+    # The watcher is event-driven: the exit is delivered as soon as it is observed, so the first
+    # attempt costs no tick; each refusal then backs off exactly as before (5s interval base ×2).
+    assert sleeps == [10, 20, 40, 60, 60, 60, 60]
     adapter = runner.adapters[Platform.TELEGRAM]
     if committed is True:
         adapter.send.assert_not_awaited()

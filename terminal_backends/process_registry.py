@@ -88,6 +88,9 @@ HEARTBEAT_TICK_SECONDS = 5
 # interval plus that drain.
 _FINAL_DRAIN_MAX_CHARS = 1 << 20
 _READER_FINAL_DRAIN_WAIT_SECONDS = 1.0
+# Recheck window for a wait that no completion signal can wake (a recovered host PID, or a reader
+# blocked in an unselectable read): the only way to learn the child died is to ask the OS.
+_PID_RECHECK_SECONDS = 1.0
 # Global circuit breaker across all sessions so concurrent siblings can't collectively
 # flood the user even when each is under its own cap.
 WATCH_GLOBAL_MAX_PER_WINDOW = 15
@@ -183,6 +186,10 @@ class ProcessSession:
     _watch_strike_candidate: bool = field(default=False, repr=False)
     _watch_consecutive_strikes: int = field(default=0, repr=False)
     _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    # Waiters to doorbell exactly once, when this session's completion is published. Guarded by
+    # ``_lock`` and drained by ``_signal_completion``; callbacks run strictly OUTSIDE the lock so a
+    # listener that re-enters the registry (wait -> snapshot) can never invert it.
+    _completion_listeners: list = field(default_factory=list, repr=False)
     # Set by the _move_to_finished call that moved the session out of _running; only that call
     # publishes the completion, so a duplicate finisher must not release waiters early.
     _finish_claimed: bool = field(default=False, repr=False)
@@ -236,6 +243,48 @@ class ProcessSession:
         self.exited, self.exit_code, self.completion_reason = True, exit_code, reason
         self.termination_source = source or self.termination_source
         return True
+
+    def add_completion_listener(self, callback) -> None:
+        """Call ``callback`` exactly once, when this session's completion signal fires.
+
+        The already-completed check and the registration are one critical section under
+        ``self._lock``, the same lock ``_signal_completion`` drains under, so a waiter can never
+        register into an already-signalled session and park forever. A session that is already
+        signalled fires ``callback`` immediately — outside the lock, never under it.
+        """
+        with self._lock:
+            fire_now = self._completion_event.is_set()
+            if not fire_now:
+                self._completion_listeners.append(callback)
+        if fire_now:
+            callback()
+
+    def remove_completion_listener(self, callback) -> None:
+        """Drop a listener that never fired (timeout, cancellation, interrupt). Idempotent: the
+        callback may already have run and been cleared by ``_signal_completion``."""
+        with self._lock:
+            with suppress(ValueError):
+                self._completion_listeners.remove(callback)
+
+
+def _signal_completion(session: "ProcessSession") -> None:
+    """Publish a session's completion: set ``_completion_event`` and fire every listener once.
+
+    Both halves happen under ``session._lock`` so a concurrent ``add_completion_listener`` either
+    sees the event already set (and fires at once) or lands in the list this call drains — there is
+    no interleaving that loses the wakeup. The callbacks themselves run after the lock is released:
+    a listener is user code (a waiter snapshotting output, an asyncio bridge) and must never run
+    while a leaf session lock is held.
+    """
+    with session._lock:
+        session._completion_event.set()
+        listeners = session._completion_listeners
+        session._completion_listeners = []
+    for callback in listeners:
+        try:
+            callback()
+        except Exception:  # a broken waiter must not stop the exit path or its siblings
+            logger.debug("Completion listener for %s failed", session.id, exc_info=True)
 
 
 # Watcher routing fields, in event-dict key order (``watcher_<key>`` on the session).
@@ -622,7 +671,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 self._running.pop(session.id, None)
             self._finished[session.id] = session
         self._write_checkpoint()
-        session._completion_event.set()
+        _signal_completion(session)
 
     def _prune_uncollected_detached(self, session: ProcessSession) -> Optional[ProcessSession]:
         """Drop a recovered entry whose PID is gone, without inventing an exit.
@@ -640,7 +689,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             else:
                 self._finished.pop(session.id, None)
         self._write_checkpoint()
-        session._completion_event.set()
+        _signal_completion(session)
         return session if session.systemd_unit else None
 
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
@@ -1155,7 +1204,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # The owner releases waiters only after its notice is queued (or its publish
             # failed, so a waiter never parks forever). A duplicate leaves the event to it.
             if was_running or not session._finish_claimed:
-                session._completion_event.set()
+                _signal_completion(session)
         return was_running
 
     def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
@@ -1235,7 +1284,54 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     def is_completion_consumed(self, session_id: str) -> bool:
         """True once wait/log/kill/acked poll consumed it; keyed by the full id, never a short prefix."""
-        return session_id in self._completion_consumed
+        with self._lock:
+            return session_id in self._completion_consumed
+
+    def _consume_completion(self, session: ProcessSession, *, claim: bool = False) -> bool:
+        """Record that this caller has ``session``'s completion in hand.
+
+        The check and the add are one critical section under ``self._lock`` so two consumers that
+        observe the same exit cannot both claim it (``claim=True`` returns False to the loser —
+        exactly-once delivery). ``claim=False`` is the "already have the output" marker the
+        wait/kill paths have always set, idempotent by design.
+        """
+        with self._lock:
+            if claim and session.id in self._completion_consumed:
+                return False
+            self._completion_consumed.add(session.id)
+            return True
+
+    def _exit_needs_pid_poll(self, session: ProcessSession) -> bool:
+        """Whether only a live recheck of the child can discover this session's exit.
+
+        A recovered host-PID session has no pipe and no reader, so nothing can signal its exit.
+        A Windows (or otherwise unselectable) reader sits in a blocking read and cannot notice the
+        direct child exiting while a grandchild still holds the pipe open (#68915, #8340). Every
+        other local reader self-detects the exit and signals the completion event, so a waiter
+        there needs no timer at all.
+        """
+        if session.exited:
+            return False
+        if session.detached and session.pid_scope == "host" and not session.output_log:
+            return True
+        if session.process is None:
+            return False  # env/PTY: their own poller publishes the completion
+        reader = session._reader_thread
+        selectable = bool(session._reader_selectable and reader is not None and reader.is_alive())
+        return bool(_IS_WINDOWS or not selectable)
+
+    def _wait_slice(self, session: ProcessSession, remaining: float) -> float:
+        """Timeout for one park: the whole remaining window when the completion event is the only
+        thing that can change the answer, else a bounded recheck of the live child."""
+        if self._exit_needs_pid_poll(session):
+            return min(remaining, _PID_RECHECK_SECONDS)
+        return remaining
+
+    def _wait_any_slice(self, sessions, remaining: float) -> float:
+        """:meth:`_wait_slice` for a group: one un-signallable member forces the bounded recheck."""
+        if any(self._exit_needs_pid_poll(session) for session in sessions):
+            return min(remaining, _PID_RECHECK_SECONDS)
+        return remaining
 
     def is_session_waiting(self, session_id: str) -> bool:
         """Whether a goal loop (``hermes_cli.goals`` wait barrier) should stay parked on
@@ -1458,6 +1554,63 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self.completion_queue.put(evt)
         return results
 
+    def drain_owned_completions(self, owner_task_ids, *, requeue_unready: bool = True) -> list[dict]:
+        """Take the completion events addressed to processes a delegated child itself spawned.
+
+        A child owns its own turn loop: no gateway watcher is armed for it (its notices must not
+        reach the parent) and nothing drains ``completion_queue`` between its turns, so without
+        this a long command's completion would sit in the queue until the child finished —
+        which is why children used to fall back to ``sleep`` + ``poll``. The child's tool loop
+        calls this after every tool batch and renders what it returns into its own transcript.
+
+        Only events that are unambiguously this child's are taken, and each is marked in
+        ``_completion_consumed`` under ``self._lock`` before it is returned, so a later CLI/TUI/
+        gateway drain can never deliver it a second time (exactly-once). An event is taken when:
+
+        * its ``owner_task_id`` is one of ``owner_task_ids`` (the RAW spawning id, so a process
+          handed to the parent by ``handoff`` — which rewrites the owner — is left alone);
+        * the session carries ``notify_on_complete`` (an untracked exit has no completion);
+        * the exit is recorded and its output is published (``exited and not
+          _reader_finalizing``), so a truncated tail is never consumed as the result;
+        * the session is visible in the caller's sandbox scope (``sandbox_visible``);
+        * nobody has consumed it yet (``poll(acknowledge=True)``, ``log``, ``wait``, ``kill``).
+
+        Events that fail a condition are put back for their rightful consumer — except an
+        already-consumed one, which is dropped: requeueing it could resurface a duplicate notice.
+        """
+        owners = {str(o) for o in (owner_task_ids or ()) if o}
+        if not owners:
+            return []
+        from terminal_backends.hosted_scope import sandbox_visible
+
+        drained: list[dict] = []
+        requeue: list[dict] = []
+        while True:
+            try:
+                evt = self.completion_queue.get_nowait()
+            except Exception:
+                break
+            if evt.get("type") != "completion" or str(evt.get("owner_task_id") or "") not in owners:
+                requeue.append(evt)
+                continue
+            session_id = str(evt.get("session_id") or "")
+            session = self.get(session_id) if session_id else None
+            if session is None or not session.notify_on_complete or not sandbox_visible(session.sandbox_key):
+                requeue.append(evt)
+                continue
+            with session._lock:
+                published = session.exited and not self._reader_finalizing(session)
+            if not published:
+                requeue.append(evt)  # reader still on its final drain: not the result yet
+                continue
+            if not self._consume_completion(session, claim=True):
+                continue  # already in someone's hands (wait/log/kill/acked poll): never repeat it
+            drained.append(evt)
+        if requeue_unready:
+            for evt in requeue:
+                self.completion_queue.put(evt)
+        return drained
+
     # Minimum suffix chars for prefix resolution; "p"/"proc_1" are too collision-prone.
     _MIN_PREFIX_CHARS = 4
 
@@ -1636,7 +1789,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Block until the process exits, the timeout elapses, the user interrupts, or a
         mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
         ``timeout`` defaults to (and is clamped by) TERMINAL_TIMEOUT. Returns a dict
-        with status exited|timeout|interrupted|not_found|error and an output snapshot."""
+        with status exited|timeout|interrupted|not_found|error and an output snapshot.
+
+        One ``threading.Event`` carries every release condition: the session's completion
+        listener sets it on exit, ``tools.context`` sets it on ``/stop`` or a yield request,
+        and the park is otherwise a single blocking wait — no 1 Hz tick. A session whose exit
+        nothing can signal (a recovered host PID, or an unselectable reader) keeps a bounded
+        recheck; see :meth:`_exit_needs_pid_poll`.
+        """
+        from tools import context as _context
         from tools.context import consume_yield as _consume_yield, is_interrupted as _is_interrupted
 
         max_timeout = max_wait_timeout()
@@ -1652,38 +1813,53 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        # The listener is registered on the object the registry tracks for this id; every finish
+        # path publishes on that same object, so the doorbell can never ring on a copy.
+        watched = session
+        wake = threading.Event()
         deadline = time.monotonic() + effective_timeout
-        while time.monotonic() < deadline:
-            session = self._refresh_detached_session(session)
-            if session is None:
-                return _not_found(session_id)
-            self._reconcile_local_exit(session)  # orphaned-pipe reader guard
-            result = None
-            if session.exited and not self._reader_finalizing(session):
-                self._completion_consumed.add(session.id)
-                result = self._exit_snapshot(session, "exited")
-            elif _is_interrupted():
-                result = {
-                    "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
-                    "note": "User sent a new message -- wait interrupted"}
-            elif _consume_yield(threading.current_thread().ident):
-                # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
-                # the user's message is delivered instead of parked behind this wait. The
-                # process is untouched and still notify-tracked; the model should read the
-                # steer text and respond, not re-issue the wait (kimi-code#3697 class).
-                result = {
-                    "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
-                    "process_running": True,
-                    "note": ("User sent a new message -- wait released; the process is still "
-                             "running and you will be notified on exit. Respond to the user now.")}
-            if result is not None:
-                if timeout_note:
-                    result["timeout_note"] = timeout_note
-                return result
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            session._completion_event.wait(timeout=min(1.0, remaining))
+        # Registered BEFORE the first state check: a completion or interrupt that lands between
+        # the check and the park is remembered by the event instead of lost.
+        watched.add_completion_listener(wake.set)
+        try:
+            _context.register_wake_event(wake)
+            while True:
+                session = self._refresh_detached_session(session)
+                if session is None:
+                    return _not_found(session_id)
+                self._reconcile_local_exit(session)  # orphaned-pipe reader guard
+                result = None
+                if session.exited and not self._reader_finalizing(session):
+                    self._consume_completion(session)
+                    result = self._exit_snapshot(session, "exited")
+                elif _is_interrupted():
+                    result = {
+                        "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
+                        "note": "User sent a new message -- wait interrupted"}
+                elif _consume_yield(threading.current_thread().ident):
+                    # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
+                    # the user's message is delivered instead of parked behind this wait. The
+                    # process is untouched and still notify-tracked; the model should read the
+                    # steer text and respond, not re-issue the wait (kimi-code#3697 class).
+                    result = {
+                        "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
+                        "process_running": True,
+                        "note": ("User sent a new message -- wait released; the process is still "
+                                 "running and you will be notified on exit. Respond to the user now.")}
+                if result is not None:
+                    if timeout_note:
+                        result["timeout_note"] = timeout_note
+                    return result
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wake.wait(timeout=self._wait_slice(session, remaining))
+                wake.clear()
+        finally:
+            # Both registrations always come out: a timeout, an interrupt, a yield, an exception
+            # and a cancelled caller must not leave a listener or a wake event behind.
+            _context.unregister_wake_event(wake)
+            watched.remove_completion_listener(wake.set)
         result = {
             "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
             # Not a failure — models re-issued identical waits after misreading this as an error.
@@ -1706,6 +1882,133 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return {
             "status": status, "command": session.command,
             **ProcessRegistry._exit_fields(session), **_completion_output(session)}
+
+    def _authorize_wait_any(self, session_ids, task_id: str | None) -> tuple[list[ProcessSession], list[str]]:
+        """Resolve every requested id through the ``process_manage`` ownership gate.
+
+        Returns the authorized sessions (deduplicated, in request order) and the ids that could
+        not be acted on. A refused id is reported exactly like a missing one — the caller answers
+        with the same ``not_found`` shape, so a foreign live id is not even enumerable.
+        """
+        from tools.process_registry_access import resolve_actionable
+
+        sessions: list[ProcessSession] = []
+        refused: list[str] = []
+        seen: set[str] = set()
+        for raw in session_ids:
+            requested = str(raw or "")
+            if not requested:
+                continue
+            allowed, resolved_id = resolve_actionable(requested, task_id)
+            session = self.get(resolved_id) if allowed else None
+            if session is None:
+                refused.append(requested)
+                continue
+            if session.id in seen:
+                continue
+            seen.add(session.id)
+            sessions.append(session)
+        return sessions, refused
+
+    def wait_any(self, session_ids, timeout: int | None = None, task_id: str | None = None) -> dict:
+        """Block until the FIRST of ``session_ids`` exits, then return its result.
+
+        The multi-process form of :meth:`wait`: a delegated agent or a fan-out driver that
+        started several bounded commands can park on all of them at once instead of polling
+        each, or ``sleep``-ing between checks. Every id goes through the same ownership gate as
+        any other ``process_manage`` action (:func:`resolve_actionable`), one ``threading.Event``
+        is shared by every session's completion listener and by the thread's interrupt/yield
+        state, and only the session that actually exited is consumed — under ``self._lock`` — so
+        exactly one consumer ever gets its completion.
+
+        Status: ``exited`` (``session_id`` names the winner), ``timeout`` (nothing exited in the
+        window; ``still_running`` lists what is still going), ``interrupted``, or ``not_found``
+        when no requested id was actionable at all.
+        """
+        from tools import context as _context
+        from tools.context import consume_yield as _consume_yield, is_interrupted as _is_interrupted
+
+        max_timeout = max_wait_timeout()
+        if timeout is not None and timeout <= 0:
+            return {"status": "error", "error": f"timeout must be positive (got {timeout})"}
+        requested = [str(sid) for sid in (session_ids or ()) if str(sid or "").strip()]
+        if not requested:
+            return {"status": "error", "error": "session_ids must name at least one process"}
+        timeout_note = None
+        effective_timeout = timeout or max_timeout
+        if timeout and timeout > max_timeout:
+            effective_timeout = max_timeout
+            timeout_note = f"Requested wait of {timeout}s was clamped to configured limit of {max_timeout}s"
+        sessions, refused = self._authorize_wait_any(requested, task_id)
+        if not sessions:
+            return _not_found(requested[0] if len(requested) == 1 else ", ".join(requested))
+
+        wake = threading.Event()
+        watched = list(sessions)
+        deadline = time.monotonic() + effective_timeout
+        for session in watched:
+            session.add_completion_listener(wake.set)
+        try:
+            _context.register_wake_event(wake)
+            while True:
+                running: list[ProcessSession] = []
+                exited: list[ProcessSession] = []
+                for session in sessions:
+                    refreshed = self._refresh_detached_session(session)
+                    if refreshed is None:
+                        continue  # pruned: not running, not exited — nothing to report
+                    self._reconcile_local_exit(refreshed)
+                    if refreshed.exited and not self._reader_finalizing(refreshed):
+                        exited.append(refreshed)
+                    else:
+                        running.append(refreshed)
+                for session in exited:
+                    # Consume under ``self._lock``: a wait/log/poll elsewhere that already took
+                    # this completion wins, and this caller keeps waiting instead of repeating it.
+                    if not self._consume_completion(session, claim=True):
+                        continue
+                    result = self._exit_snapshot(session, "exited")
+                    result["session_id"] = session.id
+                    result["still_running"] = [s.id for s in running] + [
+                        s.id for s in exited if s is not session]
+                    if refused:
+                        result["not_found"] = refused
+                    if timeout_note:
+                        result["timeout_note"] = timeout_note
+                    return result
+                if _is_interrupted():
+                    return {"status": "interrupted", "still_running": [s.id for s in running],
+                            "note": "User sent a new message -- wait interrupted"}
+                if _consume_yield(threading.current_thread().ident):
+                    return {"status": "interrupted", "still_running": [s.id for s in running],
+                            "process_running": True,
+                            "note": ("User sent a new message -- wait released; the processes are "
+                                     "still running and you will be notified as they exit.")}
+                if not running:
+                    # Every requested process has exited and its completion is already in another
+                    # consumer's hands (or the entry is gone): waiting longer would return nothing.
+                    return {"status": "already_consumed", "still_running": [],
+                            "not_found": refused, "session_ids": [s.id for s in exited],
+                            "note": ("Every requested process has finished and its result was "
+                                     "already delivered or read.")}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wake.wait(timeout=self._wait_any_slice(running, remaining))
+                wake.clear()
+        finally:
+            _context.unregister_wake_event(wake)
+            for session in watched:
+                session.remove_completion_listener(wake.set)
+        result = {"status": "timeout", "process_running": True,
+                  "still_running": [s.id for s in running]}
+        if refused:
+            result["not_found"] = refused
+        base_note = (f"Wait window of {effective_timeout}s elapsed — no process exited. This is not an error.")
+        base_note += (" Use process_manage(action='wait_any', session_ids=[...]) again, or rely on "
+                      "notify_on_complete, instead of polling each one.")
+        result["timeout_note"] = f"{timeout_note}. {base_note}" if timeout_note else base_note
+        return result
 
     def kill_process(
         self, session_id: str, *, source: str = "process.kill", consume_output: bool = True,
