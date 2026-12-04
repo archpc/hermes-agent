@@ -172,7 +172,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
 # case-insensitive filesystems (macOS/Windows) cannot slip past; on case-sensitive filesystems most loaders
 # probe common case variants too, so the stricter behavior is kept uniform.
 _PROTECTED_INSTRUCTION_BASENAMES = frozenset({
-    "agents.md", "claude.md", "soul.md", ".cursorrules"})
+    "agents.md", "agents.override.md", "claude.md", "soul.md", ".cursorrules", ".hermes.md", "hermes.md"})
 
 
 def _name_key(name: str) -> str:
@@ -251,11 +251,12 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
             return None
 
     for candidate in (normalized, resolved):
-        # Project-local .hermes config dirs (<repo>/.hermes/config.yaml) steer
-        # behavior too. Only the IMMEDIATE parent counts — matching any ancestor
-        # would gate every write inside a checkout living under ~/.hermes.
+        # Project-local .hermes config dirs (<repo>/.hermes/config.yaml) and
+        # .cursor/rules/* steer behavior too.
         parts = candidate.replace("\\", "/").rstrip("/").split("/")
         if len(parts) >= 2 and deny_key(parts[-2]) == ".hermes":
+            return candidate
+        if len(parts) >= 3 and deny_key(parts[-3]) == ".cursor" and deny_key(parts[-2]) == "rules":
             return candidate
     return None
 

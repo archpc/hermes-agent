@@ -801,9 +801,19 @@ def _context_files_part(agent: Any, ctx_len: Optional[int], soul_loaded: bool) -
         return []
     launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
     cwd = resolve_context_cwd(include_session_override=not launch_artifact)
-    return [_pb.build_context_files_prompt(
-        cwd=cwd, skip_soul=soul_loaded, context_length=ctx_len,
-        allow_install_tree_fallback=agent.platform in ("cli", "tui"), home_override=_agent_home(agent))]
+    sink: list[tuple[str, str]] = []
+    token = _pb._CONTEXT_PROVENANCE_SINK.set(sink)
+    try:
+        rendered = _pb.build_context_files_prompt(
+            cwd=cwd, skip_soul=soul_loaded, context_length=ctx_len,
+            allow_install_tree_fallback=agent.platform in ("cli", "tui"), home_override=_agent_home(agent))
+    finally:
+        _pb._CONTEXT_PROVENANCE_SINK.reset(token)
+    agent._startup_context_sources = list(sink)
+    tracker = getattr(agent, "_subdirectory_hints", None)
+    if tracker is not None and hasattr(tracker, "record_startup_sources"):
+        tracker.record_startup_sources(sink)
+    return [rendered]
 
 
 def _join_tier(parts: list[Optional[str]]) -> str:

@@ -218,7 +218,7 @@ def _segments(tokens: list[str]) -> Iterable[tuple[list[str], list[str], str]]:
     targets: list[str] = []
     it = iter(tokens)
     for tok in it:
-        if ">" in tok and set(tok) <= set("&>|0123456789"):
+        if ">" in tok and set(tok) <= set("&<>|0123456789"):
             if not tok.endswith("&"):
                 target = next(it, "")
                 if target and not target.startswith("&") and target != "/dev/null":
@@ -454,6 +454,77 @@ def _command_refusal(command: str, cwd: str, locked, record, depth: int = 0) -> 
             elif ch == ")" and subshells:
                 cwd = subshells.pop()
     return None
+
+
+def extract_command_write_targets(command: str, cwd: str) -> list[str]:
+    """Best-effort expanded write-target paths for *command* using the shared shell walker.
+
+    Reuses ``_tokens`` / ``_segments`` / ``_strip_wrappers`` / ``_target_directory`` /
+    ``_expand`` so terminal guards never duplicate shell tokenization. Joins source
+    basenames onto ``-t`` / ``--target-directory`` destinations (e.g. ``cp -t dir src/.hermes.md``).
+    """
+    cwd = cwd or os.getcwd()
+    env = _shell_env()
+    subshells: list[str] = []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(path: str) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    for argv, targets, separator in _segments(_tokens(command)):
+        words = argv[1:] if argv[:1] == ["export"] else argv
+        if words and all(_ASSIGNMENT.match(w) for w in words):
+            for w in words:
+                name, value = _ASSIGNMENT.match(w).groups()
+                env[name] = _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), value)
+            argv = []
+        for target in targets:
+            for path in _expand(target, cwd, env):
+                _add(path)
+        argv = _strip_wrappers(argv)
+        if argv and argv[0] in ("cd", "pushd") and len(argv) > 1:
+            cwd = _expand(argv[1], cwd, env)[0]
+        elif argv:
+            verb, args = os.path.basename(argv[0]), argv[1:]
+            if verb in _WRITES_EVERY_OPERAND or verb == "tee":
+                for op in _operands(args):
+                    for path in _expand(op, cwd, env):
+                        _add(path)
+            elif verb in _WRITES_LAST_OPERAND:
+                target_dir, rest = _target_directory(args)
+                ops = _operands(rest)
+                if target_dir is not None:
+                    for td in _expand(target_dir, cwd, env):
+                        _add(td)
+                        for src in ops:
+                            base = os.path.basename(src.rstrip("/"))
+                            if base:
+                                _add(os.path.join(td, base))
+                elif ops:
+                    dest = ops[-1]
+                    for d in _expand(dest, cwd, env):
+                        _add(d)
+                        if len(ops) >= 2 and (os.path.isdir(d) or dest.endswith("/")):
+                            for src in ops[:-1]:
+                                base = os.path.basename(src.rstrip("/"))
+                                if base:
+                                    _add(os.path.join(d, base))
+            elif verb in _INPLACE_EDITORS and any(
+                a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a)
+                for a in args
+            ):
+                for op in _operands(args):
+                    for path in _expand(op, cwd, env):
+                        _add(path)
+        for ch in separator:
+            if ch == "(":
+                subshells.append(cwd)
+            elif ch == ")" and subshells:
+                cwd = subshells.pop()
+    return out
 
 
 def command_refusal(command: str, cwd: str) -> str | None:

@@ -242,8 +242,26 @@ def _preload_child_skills(skills: Optional[list[str]]) -> str:
         return ""
 
 
-def child_task_message(goal: str, context: Optional[str], *, skills: Optional[list[str]] = None) -> str:
-    """The child's first user turn: the parent's context, optional preloaded skills, then the goal.
+def build_delegated_project_context(cwd: Optional[str]) -> tuple[str, list[tuple[str, str]]]:
+    """Render target-root project context files and their exact ``(realpath, sha256)`` provenance."""
+    if not cwd or not str(cwd).strip():
+        return "", []
+    with _quiet("subagent: target project-context load failed", exc_info=True):
+        from agent.prompt_builder import build_context_files_prompt_with_provenance
+        text, sources = build_context_files_prompt_with_provenance(cwd=str(cwd), skip_soul=True)
+        return text.strip(), sources
+    return "", []
+
+
+def child_task_message(
+    goal: str,
+    context: Optional[str],
+    *,
+    skills: Optional[list[str]] = None,
+    project_context: Optional[str] = None,
+) -> str:
+    """The child's first user turn: the parent's context, optional preloaded skills,
+    optional target project context, then the goal.
 
     Context first, so siblings given one brief send the same leading bytes, and registered as the
     message's stable prefix, which gives it a cache breakpoint of its own on marker routes. Every
@@ -253,21 +271,24 @@ def child_task_message(goal: str, context: Optional[str], *, skills: Optional[li
     """
     skills_text = _preload_child_skills(skills)
     has_context = bool(context and context.strip())
-    if not has_context and not skills_text:
+    proj_text = (project_context or "").strip()
+    if not has_context and not skills_text and not proj_text:
         return goal
     from agent.prompt_cache_boundary import register_stable_prefix
 
-    if has_context and skills_text:
+    sections: list[str] = []
+    if has_context:
         context_prefix = f"CONTEXT:\n{context}\n\n"
         register_stable_prefix(context_prefix)
-        return f"{context_prefix}SKILLS:\n{skills_text}\n\nTASK:\n{goal}"
-    if has_context:
-        prefix = f"CONTEXT:\n{context}\n\nTASK:\n"
-        register_stable_prefix(prefix)
-        return prefix + goal
-    skills_prefix = f"SKILLS:\n{skills_text}\n\nTASK:\n"
-    register_stable_prefix(skills_prefix)
-    return f"{skills_prefix}{goal}"
+        sections.append(f"CONTEXT:\n{context}")
+    if skills_text:
+        skills_section = f"SKILLS:\n{skills_text}"
+        if not has_context:
+            register_stable_prefix(f"{skills_section}\n\nTASK:\n" if not proj_text else f"{skills_section}\n\n")
+        sections.append(skills_section)
+    if proj_text:
+        sections.append(f"PROJECT CONTEXT:\n{proj_text}")
+    return "\n\n".join(sections) + f"\n\nTASK:\n{goal}"
 
 
 def _resolve_workspace_hint(parent_agent) -> Optional[str]:

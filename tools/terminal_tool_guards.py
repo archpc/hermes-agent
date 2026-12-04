@@ -693,3 +693,40 @@ def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], sessio
         return None
     logger.warning("Blocked write to a locked skill (command: %s)", _safe_command_preview(command))
     return _blocked_json(f"Blocked: {reason}", "blocked")
+
+
+def protected_instruction_block(
+    *, command: str, cwd: str, workdir: Optional[str], session_key: str,
+) -> Optional[str]:
+    """Gate commands that write to protected agent-instruction files (AGENTS.md, .hermes.md, etc.).
+
+    Reuses ``tools.skill_lock.extract_command_write_targets`` (no duplicate shell tokenizer)
+    and ``tools.file_tools_write_guards._check_protected_instruction_write``. Local backend only.
+    Returns the JSON error string when blocked, else None.
+    """
+    from tools.file_tools_write_guards import (
+        _check_protected_instruction_write,
+        _protected_instruction_config,
+        _protected_instruction_reason,
+    )
+    from tools.skill_lock import extract_command_write_targets
+    from tools.terminal_tool import _resolve_command_cwd
+
+    enabled, extra = _protected_instruction_config()
+    if not enabled:
+        return None
+    guard_cwd = _resolve_command_cwd(workdir=workdir, default_cwd=cwd, session_key=session_key)
+    targets = extract_command_write_targets(command, guard_cwd)
+    if not targets:
+        return None
+    hits = [
+        t for t in targets
+        if _protected_instruction_reason(t, task_id=session_key, enabled=enabled, extra_patterns=extra) is not None
+    ]
+    if not hits:
+        return None
+    refusal = _check_protected_instruction_write(hits, task_id=session_key)
+    if refusal is None:
+        return None
+    logger.warning("Blocked write to protected instruction file (command: %s)", _safe_command_preview(command))
+    return _blocked_json(refusal, "blocked")

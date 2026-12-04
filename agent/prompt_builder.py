@@ -5,6 +5,7 @@ with memory and ephemeral prompts.
 """
 
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -1711,15 +1712,31 @@ def _project_context_suppressed(cwd: Optional[str], cwd_path: Path, allow_instal
     return cwd is None and not allow_install_tree_fallback and _is_install_tree(cwd_path)
 
 
-def _load_hermes_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
+_CONTEXT_PROVENANCE_SINK: contextvars.ContextVar[Optional[list[tuple[str, str]]]] = contextvars.ContextVar(
+    "_context_provenance_sink", default=None,
+)
+
+
+def _source_provenance(path: Path, content: str) -> tuple[str, str]:
+    """Exact ``(realpath, sha256)`` pair for a rendered context file."""
+    return (os.path.realpath(path), hashlib.sha256(content.encode("utf-8")).hexdigest())
+
+
+def _load_hermes_md(
+    cwd_path: Path, context_length: Optional[int] = None, sources: Optional[list[tuple[str, str]]] = None,
+) -> str:
     """.hermes.md / HERMES.md — nearest match walking up to the git root."""
     for label, path, content in _hermes_md_candidates(cwd_path):
         if content:
+            if sources is not None:
+                sources.append(_source_provenance(path, content))
             return _context_section(_strip_yaml_frontmatter(content), label, ".hermes.md", path, context_length)
     return ""
 
 
-def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
+def _load_agents_md(
+    cwd_path: Path, context_length: Optional[int] = None, sources: Optional[list[tuple[str, str]]] = None,
+) -> str:
     """AGENTS.md — merged directory chain from git root down to cwd.
 
     Each directory on the chain (see ``_agents_md_candidates``) contributes its ``AGENTS.override.md`` /
@@ -1735,6 +1752,8 @@ def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str
     for label, candidate, content in _agents_md_candidates(cwd_path):
         if content and content not in seen_content:  # else: empty, or an identical copy along the chain
             seen_content.add(content)
+            if sources is not None:
+                sources.append(_source_provenance(candidate, content))
             sections.append(_context_section(content, label, label, candidate, context_length))
     if len(sections) <= 1:
         return sections[0] if sections else ""
@@ -1743,24 +1762,77 @@ def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str
                              read_path=str(cwd_path.resolve() / "AGENTS.md"))
 
 
-def _load_claude_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
+def _load_claude_md(
+    cwd_path: Path, context_length: Optional[int] = None, sources: Optional[list[tuple[str, str]]] = None,
+) -> str:
     """CLAUDE.md / claude.md — cwd only."""
     for name, path, content in _claude_md_candidates(cwd_path):
         if content:
+            if sources is not None:
+                sources.append(_source_provenance(path, content))
             return _context_section(content, name, "CLAUDE.md", path, context_length)
     return ""
 
 
-def _load_cursorrules(cwd_path: Path, context_length: Optional[int] = None) -> str:
+def _load_cursorrules(
+    cwd_path: Path, context_length: Optional[int] = None, sources: Optional[list[tuple[str, str]]] = None,
+) -> str:
     """.cursorrules + .cursor/rules/*.mdc — cwd only, concatenated."""
-    cursorrules_content = "".join(
-        f"## {label}\n\n{_scan_context_content(content, label)}\n\n"
-        for label, _path, content in _cursorrules_candidates(cwd_path) if content
-    )
+    parts: list[str] = []
+    for label, path, content in _cursorrules_candidates(cwd_path):
+        if content:
+            if sources is not None:
+                sources.append(_source_provenance(path, content))
+            parts.append(f"## {label}\n\n{_scan_context_content(content, label)}\n\n")
+    cursorrules_content = "".join(parts)
     if not cursorrules_content:
         return ""
     return _truncate_content(cursorrules_content, ".cursorrules", context_length=context_length,
                              read_path=str(cwd_path / ".cursorrules"))
+
+
+def build_context_files_prompt_with_provenance(
+    cwd: Optional[str] = None, skip_soul: bool = False, context_length: Optional[int] = None,
+    allow_install_tree_fallback: bool = False, home_override: Path | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Like ``build_context_files_prompt``, returning ``(prompt_text, loaded_sources)``.
+
+    ``loaded_sources`` records exact ``(realpath, sha256)`` pairs for every
+    project context file rendered into ``prompt_text``.
+    """
+    from agent.safe_worker_policy import safe_worker_enabled
+    from tools.context import host_feature_enabled
+
+    if safe_worker_enabled() or not host_feature_enabled("context_files"):
+        return "", []  # hosted: the project's files are in the agent's sandbox, this host's are not its
+    cwd_path = _context_cwd_path(cwd)
+    loaded_sources: list[tuple[str, str]] = []
+    if cwd_path is None:
+        sections = []
+    elif _project_context_suppressed(cwd, cwd_path, allow_install_tree_fallback):
+        logger.warning(
+            "skipping project-context discovery: working-directory resolution fell back to the Hermes "
+            "install tree (%s) — set terminal.cwd to your project directory", cwd_path,
+        )
+        sections = []
+    else:
+        rendered = (
+            _load_hermes_md(cwd_path, context_length, sources=loaded_sources)
+            or _load_agents_md(cwd_path, context_length, sources=loaded_sources)
+            or _load_claude_md(cwd_path, context_length, sources=loaded_sources)
+            or _load_cursorrules(cwd_path, context_length, sources=loaded_sources)
+        )
+        sections = [rendered]
+    if not skip_soul:
+        sections.append(load_soul_md(context_length, home_override=home_override))
+    sections = [s for s in sections if s]
+    if not sections:
+        return "", loaded_sources
+    return (
+        "# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n"
+        + "\n".join(sections),
+        loaded_sources,
+    )
 
 
 def build_context_files_prompt(
@@ -1773,27 +1845,11 @@ def build_context_files_prompt(
     AGENTS.md chain (git root → cwd) → CLAUDE.md (cwd) → .cursorrules + .cursor/rules/*.mdc (cwd). SOUL.md
     from HERMES_HOME is independent and always included unless *skip_soul* (already the identity slot).
     """
-    from agent.safe_worker_policy import safe_worker_enabled
-    from tools.context import host_feature_enabled
-
-    if safe_worker_enabled() or not host_feature_enabled("context_files"):
-        return ""  # hosted: the project's files are in the agent's sandbox, this host's are not its
-    cwd_path = _context_cwd_path(cwd)
-    if cwd_path is None:
-        sections = []
-    elif _project_context_suppressed(cwd, cwd_path, allow_install_tree_fallback):
-        logger.warning(
-            "skipping project-context discovery: working-directory resolution fell back to the Hermes "
-            "install tree (%s) — set terminal.cwd to your project directory", cwd_path,
-        )
-        sections = []
-    else:
-        sections = [_load_hermes_md(cwd_path, context_length) or _load_agents_md(cwd_path, context_length)
-                    or _load_claude_md(cwd_path, context_length) or _load_cursorrules(cwd_path, context_length)]
-    if not skip_soul:
-        sections.append(load_soul_md(context_length, home_override=home_override))
-    sections = [s for s in sections if s]
-    if not sections:
-        return ""
-    return ("# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n"
-            + "\n".join(sections))
+    prompt_text, loaded_sources = build_context_files_prompt_with_provenance(
+        cwd=cwd, skip_soul=skip_soul, context_length=context_length,
+        allow_install_tree_fallback=allow_install_tree_fallback, home_override=home_override,
+    )
+    sink = _CONTEXT_PROVENANCE_SINK.get()
+    if sink is not None:
+        sink.extend(loaded_sources)
+    return prompt_text

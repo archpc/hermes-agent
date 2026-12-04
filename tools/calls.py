@@ -202,6 +202,25 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
         if block_message is not None:
             return function_args, (tool_error(block_message), "plugin_block", block_message)
 
+    # Target-aware project context hold for structured file mutations (write_file, patch):
+    # if governing project instructions for the target have not been delivered yet (or target
+    # resolution fails closed on ELOOP/EACCES), hold without modifying disk.
+    if function_name in {"write_file", "patch"}:
+        try:
+            from agent.subdirectory_hints import get_active_hint_tracker
+            tracker = get_active_hint_tracker()
+            if tracker is not None:
+                hold = tracker.check_pre_execution_mutation(function_name, function_args, task_id=ids.task_id)
+                if hold is not None:
+                    error_type = (
+                        "project_context_unreadable"
+                        if '"project_context_unreadable"' in hold
+                        else "project_context_required"
+                    )
+                    return function_args, (hold, error_type, None)
+        except Exception as _ctx_err:
+            logger.debug("project context pre-execution check error: %s", _ctx_err)
+
     # ACP/Zed edit approval before any file mutation. The requester is bound
     # via ContextVar only for ACP sessions, so CLI/gateway paths are unaffected.
     try:

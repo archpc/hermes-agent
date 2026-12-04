@@ -989,11 +989,13 @@ class _ChildRun:
         # action='continue': the child picks up where it stopped (its last cwd, its own worktree), not the parent's.
         resumed = getattr(self.child, "_delegate_continue_workspace", None)
         resumed = resumed if isinstance(resumed, dict) else None
+        effective_child_cwd: Optional[str] = None
         with _quiet("Child cwd seed failed: %s"):
             from tools.terminal_tool import get_session_cwd, record_session_cwd, register_container_alias
             parent_cwd = get_session_cwd(self.parent_task_id)
+            effective_child_cwd = resumed["cwd"] if resumed else parent_cwd
             with child_profile_scope(self.child):
-                record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
+                record_session_cwd(self.child_task_id, effective_child_cwd)
             register_container_alias(self.child_task_id, self.parent_task_id)
 
         if resumed is not None:
@@ -1001,13 +1003,26 @@ class _ChildRun:
         else:
             self.worktree_info = _create_isolated_worktree(self.parent_agent, self.parent_task_id, self.subagent_id)
         if self.worktree_info is not None and resumed is None:
+            effective_child_cwd = self.worktree_info["path"]
             with _quiet("worktree cwd seed failed: %s"), child_profile_scope(self.child):
                 from tools.terminal_tool import record_session_cwd as _rsc
-                _rsc(self.child_task_id, self.worktree_info["path"])
+                _rsc(self.child_task_id, effective_child_cwd)
             # The child's context is already built; carry the isolation contract on
             # the goal message instead (same turn, no system-prompt mutation).
             from agent.subagents.worktree import build_worktree_context_note
             self.goal = self.goal + build_worktree_context_note(self.worktree_info)
+
+        with _quiet("Child subdirectory hints init failed: %s"), child_profile_scope(self.child):
+            from agent.subdirectory_hints import SubdirectoryHintTracker
+            from tools.delegate_tool_progress import build_delegated_project_context
+            proj_ctx_text, proj_ctx_sources = build_delegated_project_context(effective_child_cwd)
+            tracker = SubdirectoryHintTracker(
+                working_dir=effective_child_cwd,
+                enabled=True,
+                startup_sources=proj_ctx_sources,
+            )
+            self.child._subdirectory_hints = tracker
+            self.child._delegate_project_context = proj_ctx_text
         self.wall_start = time.time()
         self.parent_reads_snapshot = list(file_state.known_reads(self.parent_task_id)) if self.parent_task_id else []
         with _quiet("Durable subagent record failed: %s"):
@@ -1105,6 +1120,7 @@ class _ChildRun:
             self.goal,
             getattr(child, "_delegate_context", None),
             skills=getattr(child, "_delegate_skills", None),
+            project_context=getattr(child, "_delegate_project_context", None),
         )
         task_text = self.goal if resume else _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text

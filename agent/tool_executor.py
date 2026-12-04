@@ -1178,7 +1178,9 @@ def _commit_tool_result(
     note_tool_result(agent, function_name, tool_call_id, function_result, persisted_result)
     release_replaced_skill_view(effective_task_id, tool_call_id, persisted_result)
 
-    subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
+    subdir_hints = agent._subdirectory_hints.check_tool_call(
+        function_name, function_args, task_id=effective_task_id,
+    )
     if subdir_hints:
         if _is_multimodal_tool_result(persisted_result):
             # Hint goes on the text summary part so the model still sees it; image blocks untouched.
@@ -1702,8 +1704,10 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
 
     spinner = _start_quiet_tool_spinner(agent, "", {}, label=f"⚡ running {num_tools} tools concurrently")
+    from agent.subdirectory_hints import bind_hint_tracker
     try:
-        batch.run()
+        with bind_hint_tracker(getattr(agent, "_subdirectory_hints", None)):
+            batch.run()
     finally:
         if spinner:
             finished = [r for r in batch.results if r is not None]
@@ -1958,14 +1962,16 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
     from types import SimpleNamespace
+    from agent.subdirectory_hints import bind_hint_tracker
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
-    for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
-        with terminal_approval_batch(agent, calls, messages, effective_task_id):
-            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
-    if finalize:
-        _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
+    with bind_hint_tracker(getattr(agent, "_subdirectory_hints", None)):
+        for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
+            with terminal_approval_batch(agent, calls, messages, effective_task_id):
+                _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+        if finalize:
+            _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
 
 
 def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
@@ -2033,24 +2039,26 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
     once here (segments run with ``finalize=False``); each segment executor checks the
     interrupt flag up front, so an interrupt drains later segments with one result per call."""
     from types import SimpleNamespace
+    from agent.subdirectory_hints import bind_hint_tracker
 
     if segments is None:
         _active_env = get_active_env(effective_task_id)
         _exec_cwd = Path(_active_env.cwd) if _active_env is not None and _active_env.cwd else None
         segments = _plan_tool_batch_segments(assistant_message.tool_calls, execution_cwd=_exec_cwd)
 
-    for kind, calls in segments:
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
-        segment_message = SimpleNamespace(tool_calls=list(calls))
-        run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
-        run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
+    with bind_hint_tracker(getattr(agent, "_subdirectory_hints", None)):
+        for kind, calls in segments:
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+            segment_message = SimpleNamespace(tool_calls=list(calls))
+            run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
+            run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
 
-    total_tools = len(assistant_message.tool_calls)
-    if total_tools > 0:
-        _finalize_tool_batch(agent, messages, effective_task_id, total_tools, _budget_for_agent(agent))
+        total_tools = len(assistant_message.tool_calls)
+        if total_tools > 0:
+            _finalize_tool_batch(agent, messages, effective_task_id, total_tools, _budget_for_agent(agent))
 
 
 __all__ = [
