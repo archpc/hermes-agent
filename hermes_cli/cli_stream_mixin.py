@@ -77,25 +77,36 @@ class CLIStreamMixin:
         """Called by agent for lifecycle/compaction status updates. Updates live phase & spinner."""
         if getattr(getattr(self, "agent", None), "_mute_notification_reply", False):
             return
-        now = time.monotonic()
-        self._last_event_time = now
-        kind = str(event_type or "").strip().lower()
-        msg = " ".join(str(message or "").split()).strip()
-        if kind in {"compacting", "compaction"} or ("compact" in kind and kind != "compacted"):
-            self._activity_phase = "compacting"
-            self._phase_start_time = now
-            self._spinner_text = msg or "Compacting context…"
-        elif kind == "compacted":
-            self._activity_phase = "tool" if getattr(self, "_active_tools", None) else "waiting"
-            self._phase_start_time = now
-            if msg:
+        from gateway.warning_notifications import DiagnosticText, render_notification
+
+        def show():
+            now = time.monotonic()
+            self._last_event_time = now
+            kind = str(event_type or "").strip().lower()
+            msg = " ".join(str(message or "").split()).strip()
+            if kind in {"compacting", "compaction"} or ("compact" in kind and kind != "compacted"):
+                self._activity_phase = "compacting"
+                self._phase_start_time = now
+                self._spinner_text = msg or "Compacting context…"
+            elif kind == "compacted":
+                self._activity_phase = "tool" if getattr(self, "_active_tools", None) else "waiting"
+                self._phase_start_time = now
                 self._spinner_text = msg
-        else:
-            self._activity_phase = "status"
-            self._phase_start_time = now
-            if msg:
+            else:
+                self._activity_phase = "status"
+                self._phase_start_time = now
                 self._spinner_text = msg
-        self._invalidate()
+            try:
+                self._invalidate()
+            except Exception:
+                pass
+
+        render_notification(
+            show,
+            platform="cli",
+            diagnostic=isinstance(message, DiagnosticText),
+            user_config=getattr(getattr(self, "agent", None), "_notification_config", None),
+        )
 
     def _on_notice(self, notice) -> None:
         """Queue an out-of-band AgentNotice for rendering at the next clean boundary.
@@ -301,6 +312,8 @@ class CLIStreamMixin:
         if getattr(self, "_activity_phase", "") != "thinking":
             self._activity_phase = "thinking"
             self._phase_start_time = now
+            self._spinner_text = ""
+            self._tool_start_time = 0.0
         self._reasoning_shown_this_turn = True
         if getattr(self, "_stream_box_opened", False):
             return
@@ -579,7 +592,7 @@ class CLIStreamMixin:
                 self._invalidate()
             except Exception:
                 pass
-        elif getattr(self, "_spinner_text", "").startswith("… "):
+        elif getattr(self, "_spinner_text", ""):
             try:
                 self._spinner_text = ""
                 self._invalidate()
@@ -816,31 +829,36 @@ class CLIStreamMixin:
             self._pet_reasoning = True
 
         if event_type == "tool.completed":
+            if function_name and function_name.startswith("_"):
+                return
+            import threading
             now = time.monotonic()
             self._last_event_time = now
-            active_tools = self.__dict__.setdefault("_active_tools", [])
-            popped_label = ""
-            if function_name:
-                for idx, entry in enumerate(active_tools):
-                    if entry[0] == function_name:
-                        _, popped_label, _ = active_tools.pop(idx)
-                        break
-            self._last_completed_tool = popped_label or (function_name or "")
-            self._forget_tool_label(function_name)
-            if active_tools:
-                _rem_fn, rem_label, rem_started = active_tools[0]
-                self._tool_start_time = rem_started
-                self._phase_start_time = rem_started
-                self._activity_phase = "tool"
-                self._spinner_text = (
-                    f"{rem_label} (+{len(active_tools) - 1} active)"
-                    if len(active_tools) > 1
-                    else rem_label
-                )
-            else:
-                self._tool_start_time = 0.0
-                self._spinner_text = ""
-                self._activity_phase = "waiting"
+            lock = self.__dict__.setdefault("_activity_lock", threading.Lock())
+            with lock:
+                active_tools = self.__dict__.setdefault("_active_tools", [])
+                popped_label = ""
+                if function_name:
+                    for idx, entry in enumerate(active_tools):
+                        if entry[0] == function_name:
+                            _, popped_label, _ = active_tools.pop(idx)
+                            break
+                self._last_completed_tool = popped_label or (function_name or "")
+                self._forget_tool_label(function_name)
+                if active_tools:
+                    _rem_fn, rem_label, rem_started = active_tools[0]
+                    self._tool_start_time = rem_started
+                    self._phase_start_time = rem_started
+                    self._activity_phase = "tool"
+                    self._spinner_text = (
+                        f"{rem_label} (+{len(active_tools) - 1} active)"
+                        if len(active_tools) > 1
+                        else rem_label
+                    )
+                else:
+                    self._tool_start_time = 0.0
+                    self._spinner_text = ""
+                    self._activity_phase = "waiting"
                 self._phase_start_time = now
             self._turn_summary_record(
                 function_name, kwargs.get("result"), kwargs.get("is_error", False))
@@ -900,18 +918,21 @@ class CLIStreamMixin:
             _pl = get_tool_preview_max_len()
             if _pl > 0 and len(label) > _pl:
                 label = label[:_pl - 3] + "..."
+            import threading
             formatted_label = f"{tool_row_emoji(function_name, function_args)} {label}"
-            active_tools = self.__dict__.setdefault("_active_tools", [])
-            active_tools.append((function_name, formatted_label, now))
-            self._activity_phase = "tool"
-            self._phase_start_time = now
-            self._tool_start_time = now
-            self._spinner_text = (
-                f"{formatted_label} (+{len(active_tools) - 1} active)"
-                if len(active_tools) > 1
-                else formatted_label
-            )
-            self.__dict__.setdefault("_running_tool_labels", {}).setdefault(function_name, []).append(formatted_label)
+            lock = self.__dict__.setdefault("_activity_lock", threading.Lock())
+            with lock:
+                active_tools = self.__dict__.setdefault("_active_tools", [])
+                active_tools.append((function_name, formatted_label, now))
+                self._activity_phase = "tool"
+                self._phase_start_time = now
+                self._tool_start_time = now
+                self._spinner_text = (
+                    f"{formatted_label} (+{len(active_tools) - 1} active)"
+                    if len(active_tools) > 1
+                    else formatted_label
+                )
+                self.__dict__.setdefault("_running_tool_labels", {}).setdefault(function_name, []).append(formatted_label)
             # Store args for stacked scrollback line on completion
             self._pending_tool_info.setdefault(function_name, []).append(
                 function_args if function_args is not None else {})

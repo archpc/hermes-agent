@@ -196,3 +196,101 @@ class TestTopRuleFragmentsAndElapsedTelemetry:
         lbl_80 = _delegate_spinner_label({"goal": goal_80})
         assert ("B" * 56) in lbl_80
         assert ("B" * 57) not in lbl_80
+
+    def test_on_status_compacted_clears_compacting_spinner_text(self):
+        cli_obj = _make_cli()
+        cli_obj._on_status("compacting", "")
+        assert cli_obj._activity_phase == "compacting"
+        assert cli_obj._spinner_text == "Compacting context…"
+
+        cli_obj._on_status("compacted", "")
+        assert cli_obj._activity_phase == "waiting"
+        assert cli_obj._spinner_text == ""
+        assert activity_text(cli_obj) == "Waiting for model"
+
+    def test_classic_spinner_renders_streaming_and_compacting_without_flicker(self):
+        cli_obj = _make_cli(
+            _modern_layout=False,
+            _spinner_text="",
+            _activity_phase="streaming",
+            _phase_start_time=time.monotonic() - 4.0,
+        )
+        assert "Streaming" in cli_obj._render_spinner_text()
+
+        cli_obj._activity_phase = "compacting"
+        assert "Compacting context…" in cli_obj._render_spinner_text()
+
+    def test_emit_stream_text_clears_stale_non_preview_spinner(self):
+        cli_obj = _make_cli(
+            _spinner_text="Compacting context…",
+            _stream_buf="",
+            _stream_box_opened=True,
+            _stream_box_live=True,
+            _in_stream_table=False,
+            final_response_markdown="preserve",
+        )
+        cli_obj._emit_stream_line = lambda _line: None
+        cli_obj._emit_stream_text("Short streamed line\n")
+        assert cli_obj._activity_phase == "streaming"
+        assert cli_obj._spinner_text == ""
+        assert activity_text(cli_obj) == "Streaming"
+
+    def test_internal_tool_completion_does_not_overwrite_last_completed_tool(self):
+        cli_obj = _make_cli(_last_completed_tool="read_file", _activity_phase="thinking", _spinner_text="Thinking")
+        cli_obj._on_tool_progress("tool.completed", "_thinking", "internal")
+        assert cli_obj._last_completed_tool == "read_file"
+        assert cli_obj._activity_phase == "thinking"
+        assert cli_obj._spinner_text == "Thinking"
+
+    def test_tui_after_turn_clears_visibility_state(self):
+        from types import SimpleNamespace
+
+        cli_obj = _make_cli(
+            _activity_phase="tool",
+            _phase_start_time=123.0,
+            _active_tools=[("terminal", "💻 ls", 123.0)],
+            _last_completed_tool="read_file",
+            _last_event_time=123.0,
+            _prompt_start_time=123.0,
+            _last_turn_interrupted=False,
+            _voice_mode=False,
+            _app=SimpleNamespace(invalidate=lambda: None),
+        )
+        cli_obj._pet_react_turn_end = lambda: None
+        cli_obj._turn_summary_emit = lambda: None
+        cli_obj._drain_interrupt_queue_to_pending_input = lambda: None
+        cli_obj._get_goal_manager = lambda: None
+        cli_obj._loop_runner = None
+        cli_obj._tui_after_turn()
+
+        assert cli_obj._activity_phase == ""
+        assert cli_obj._phase_start_time == 0.0
+        assert cli_obj._active_tools == []
+        assert cli_obj._last_completed_tool == ""
+        assert cli_obj._last_event_time == 0.0
+        assert cli_obj._prompt_start_time is None
+
+    def test_top_rule_very_narrow_width_preserves_style_and_fits(self):
+        now_mono = time.monotonic()
+        cli_obj = _make_cli(
+            _spinner_text="Running a long command",
+            _prompt_start_time=time.time() - 100.0,
+            _phase_start_time=now_mono - 12.0,
+            _last_event_time=now_mono - 20.0,
+            _get_tui_terminal_width=lambda: 24,
+        )
+        frags = top_rule_fragments(cli_obj)
+        plain = "".join(text for _, text in frags)
+        assert cli_obj._status_bar_display_width(plain) <= 24
+        assert any("bold" in style for style, _ in frags)
+
+    def test_quiet_label_threshold_15s(self):
+        from hermes_cli.cli_modern_layout import _quiet_label
+
+        now_mono = time.monotonic()
+        cli_below = _make_cli(_last_event_time=now_mono - 14.0)
+        cli_above = _make_cli(_last_event_time=now_mono - 15.5)
+        cli_idle = _make_cli(_agent_running=False, _last_event_time=now_mono - 30.0)
+        assert _quiet_label(cli_below) == ""
+        assert _quiet_label(cli_above) == "quiet 15s"
+        assert _quiet_label(cli_idle) == ""

@@ -212,6 +212,13 @@ class CLITuiRuntimeMixin:
         self._sync_program_resume()
         self._spinner_text = self._last_scrollback_tool = ""
         self._tool_start_time = 0.0
+        self._prompt_start_time = None
+        self._activity_phase = ""
+        self._phase_start_time = 0.0
+        self._last_completed_tool = ""
+        self._last_event_time = 0.0
+        if isinstance(getattr(self, "_active_tools", None), list):
+            self._active_tools.clear()
         self._pending_tool_info.clear()
         self.__dict__.pop("_running_tool_labels", None)
         self._pet_react_turn_end()

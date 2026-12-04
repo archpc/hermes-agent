@@ -616,6 +616,10 @@ class CLIStatusBarMixin:
             last_tool = str(getattr(self, "_last_completed_tool", "") or "").strip()
             if phase == "waiting":
                 txt = f"Waiting for model · last: {last_tool}" if last_tool else "Waiting for model"
+            elif phase == "streaming":
+                txt = "Streaming"
+            elif phase == "compacting":
+                txt = "Compacting context…"
         if not txt:
             return ""
         flow = self._spinner_token_flow()

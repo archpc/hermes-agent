@@ -320,18 +320,19 @@ def top_rule_fragments(cli) -> list:
         frame = _SPIN[int(time.monotonic() * 10) % len(_SPIN)]
         prefix = [(rule, "── "), (accent, frame + " ")]
 
-        def _build_suffix(allow_step_and_turn: bool) -> list:
+        def _build_suffix(allow_step_and_turn: bool, include_quiet: bool = True, include_flow: bool = True) -> list:
             items = []
-            for extra in (
+            extras = [
                 _elapsed_label(cli, allow_step_and_turn=allow_step_and_turn),
-                _quiet_label(cli),
-                cli._spinner_token_flow(),
-            ):
+                _quiet_label(cli) if include_quiet else "",
+                cli._spinner_token_flow() if include_flow else "",
+            ]
+            for extra in extras:
                 if extra:
                     items.append(("class:status-bar-dim bg:default", f" · {extra}"))
             return items
 
-        suffix = _build_suffix(True)
+        suffix = _build_suffix(True, True, True)
         prefix_w = sum(cli._status_bar_display_width(text) for _, text in prefix)
         suffix_w = sum(cli._status_bar_display_width(text) for _, text in suffix)
         right_w = sum(cli._status_bar_display_width(text) for _, text in right)
@@ -340,8 +341,14 @@ def top_rule_fragments(cli) -> list:
             right, right_w = [], 0
         reserved = prefix_w + suffix_w + 1 + (right_w + 1 if right else 0)
         act_budget = max(0, width - reserved)
-        if act_budget < 12:
-            suffix = _build_suffix(False)
+        for step_and_turn, inc_quiet, inc_flow in (
+            (False, True, True),
+            (False, False, True),
+            (False, False, False),
+        ):
+            if act_budget >= 12 or (prefix_w + suffix_w + 1 <= width and act_budget >= 4):
+                break
+            suffix = _build_suffix(step_and_turn, inc_quiet, inc_flow)
             suffix_w = sum(cli._status_bar_display_width(text) for _, text in suffix)
             reserved = prefix_w + suffix_w + 1 + (right_w + 1 if right else 0)
             act_budget = max(0, width - reserved)
