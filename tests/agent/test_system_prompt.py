@@ -122,6 +122,9 @@ def test_memory_guidance_respects_available_writes(stores, names, monkeypatch, t
     enabled = "memory" in names and any(stores)
     assert ("Memory is the narrow exception" in prompt) == enabled
     assert ("(skill_manage)" in prompt) == (enabled and "skill_manage" in names)
+    assert ("If you choose to retain reusable task-specific knowledge and the write is in scope" in prompt) == (
+        enabled and "skill_manage" in names
+    )
     if enabled and not stores[0]:
         assert "never target='memory'" in prompt
 

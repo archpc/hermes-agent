@@ -66,7 +66,12 @@ def test_leaf_subagent_receives_compact_skill_discovery_stub(tmp_path, monkeypat
     assert prompt, "Leaf subagent with skill tools should still get a compact discovery stub"
     assert len(prompt) < 300, f"Expected compact stub (<300 chars), got {len(prompt)} chars"
     assert "skills_list" in prompt and "skill_view" in prompt
+    assert "when its procedure adds value" in prompt
     assert "<available_skills>" not in prompt
+    leaf.valid_tool_names = ["skill_view"]
+    view_only = _skills_prompt(leaf)
+    assert "skill_view" in view_only and "skills_list" not in view_only
+    assert "when its procedure adds value" in view_only
 
 
 def test_leaf_subagent_without_discovery_tools_gets_empty_skills_prompt(tmp_path, monkeypatch):

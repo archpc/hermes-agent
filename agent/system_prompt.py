@@ -315,9 +315,8 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
 
 _LEAF_SUBAGENT_SKILLS_STUB = (
     "## Skills\n"
-    "Skills are loaded on demand. Use `skills_list(category=...)` to browse "
-    "available skills and `skill_view(name)` to load one before starting "
-    "specialized tasks."
+    "Skills are optional. Use `skills_list(category=...)` to browse "
+    "available skills and `skill_view(name)` to load one when its procedure adds value."
 )
 
 
@@ -345,7 +344,7 @@ def _leaf_subagent_skills_stub(valid_tools: Any) -> str:
     if has_view:
         return (
             "## Skills\n"
-            "Skills are loaded on demand. Use `skill_view(name)` to load a skill before starting specialized tasks."
+            "Skills are optional. Use `skill_view(name)` to load a skill when its procedure adds value."
         )
     return ""
 

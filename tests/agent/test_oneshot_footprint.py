@@ -28,7 +28,16 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
     assert "demo-skill" in prompt and "skill_view" in prompt
     assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
-    assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
+    assert "Skills are optional." in interactive_prompt
+    assert "If skill repair is in scope, use skill_manage(action='patch')" in interactive_prompt
+    assert "offer to save as a skill" not in interactive_prompt
+
+
+def test_interactive_skills_prompt_omits_repair_without_skill_manage(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
+    assert "demo-skill" in prompt and "skill_view" in prompt
+    assert "skill_manage" not in prompt
 
 
 def _skills_dir(tmp_path):
