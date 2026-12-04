@@ -907,29 +907,19 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
 
 _HEADER_BASE = (
-    "Drive a real browser for JS pages, logins, forms and clicks (Browser Use CLI). `code` runs as full "
-    "Python (stdlib available); print(...) any data you need back. Start `code` with a one-line "
-    "comment describing the step for the user in plain language, max 60 chars "
-    "(e.g. `# Searching Amazon for paper towels`) — the UI shows it as the step label.\n\n"
-    "STATE: the browser session and workspace persist across calls; Python variables do NOT (fresh "
-    "interpreter each call). The workspace dir is $BH_AGENT_WORKSPACE (also `workspace` in every result); "
-    "functions defined in agent_helpers.py there are auto-imported into every call. For multi-item tasks "
-    "('all N products / every entry'), append each batch to a JSON/CSV file in the workspace, then read it "
-    "back and aggregate in code — dedupe/count/sort with Python, not in your head — and verify the "
-    "collected count against what was asked before answering.\n\n"
-    "Batch each sub-procedure (navigate, wait, extract, act) into one call, but for long extractions "
-    "prefer several medium calls that append to workspace files over "
-    "one giant call, so progress survives timeouts."
+    "Drive a real browser for JS pages, logins, forms, and clicks. `code` runs full Python (stdlib); "
+    "print(...) needed data. Start `code` with a <=60-char `# <step>` comment for the UI.\n\n"
+    "STATE: browser session and workspace ($BH_AGENT_WORKSPACE, `workspace` in result; `agent_helpers.py` auto-imported) persist; "
+    "Python variables do NOT (fresh interpreter per call). For multi-item tasks, append batches to workspace JSON/CSV, "
+    "then dedupe/count/sort in Python and verify counts. Batch sub-procedures, but split long extractions across medium calls."
 )
 
 _HEADER_VISION = (
-    " Screenshots are attached to your context automatically: when the exec output contains a "
-    "capture_screenshot() path, the image arrives with this tool's result and you inspect it directly "
-    "with your own vision — never send browser screenshots to a separate vision tool."
+    " Screenshots from capture_screenshot() attach automatically to your context—inspect directly, never pass to a vision tool."
 )
 
 _TEXT_FIRST = (
-    "page_info() for state, js() for reading/extracting DOM text, fill_input(selector, text) for inputs, and "
+    "page_info() for state, js() for DOM text, fill_input(selector, text) for inputs, "
     "js(\"document.querySelector('…').click()\") for clicks."
 )
 
@@ -947,25 +937,19 @@ _HEADER_TEXT_ONLY = SCREENSHOTS_DETACHED + " Work text-first: " + _TEXT_FIRST
 # Target.createTarget fails with TargetAlreadyLoaded (drop the new_tab() sentence once
 # lightpanda-io/browser#1962 lands).
 _HEADER_LIGHTPANDA = (
-    " The local engine is Lightpanda (no graphical renderer, one page per session): capture_screenshot() "
-    "is unavailable, so work text-first: " + _TEXT_FIRST + " Navigate with new_tab(url) exactly once, then "
-    "goto_url(url) for every later navigation — a second new_tab() fails with TargetAlreadyLoaded."
+    " Local engine is Lightpanda (no renderer/screenshots, one page): work text-first (" + _TEXT_FIRST + "). "
+    "Call new_tab(url) once, then goto_url(url)."
 )
 
 # Pinned quick-reference for the CLI's pre-imported helpers, replacing the live
 # ``browser-use skill`` fetch (uncontrolled third-party text in every schema: version
 # drift, supply-chain exposure, byte-unstable prompt). A/B benchmarked ~equal.
 _HELPERS_DIGEST = (
-    "\n\nHELPERS (pre-imported): new_tab(url) opens/navigates (use for the FIRST navigation), goto_url(url) "
-    "navigates the current tab, wait_for_load() after navigation, page_info() summarizes the current page "
-    "state, js(expr) evaluates a JS expression and returns its value (js('document.title'); wrap function "
-    "bodies as js('(() => {...})()') — a bare '() => {...}' returns the function itself, uncalled), "
-    "fill_input(selector, text) types into inputs, click_at_xy(x, y) clicks viewport coordinates, "
-    "capture_screenshot() saves and prints a screenshot path, cdp('Domain.method', **kwargs) is raw CDP — "
-    "cdp('Accessibility.getFullAXTree')['nodes'] lists every element's role/name/backendDOMNodeId (filter "
-    "in Python before printing; it is thousands of nodes), then cdp('DOM.getBoxModel', backendNodeId=n) "
-    "gives click coordinates. ensure_real_tab() recovers from a stale/internal tab. Login walls: never guess "
-    "credentials; see the vault note below if present, otherwise stop and ask the user."
+    "\n\nHELPERS (pre-imported): new_tab(url) (first nav), goto_url(url), wait_for_load(), page_info(), "
+    "js(expr) (wrap bodies: js('(() => {...})()')), fill_input(selector, text), click_at_xy(x, y), "
+    "capture_screenshot(), cdp('Domain.method', **kwargs) (filter Accessibility.getFullAXTree['nodes'] in Python; "
+    "DOM.getBoxModel(backendNodeId=n) for coords), ensure_real_tab(). "
+    "Login/checkout/2FA: call browser_vault (never guess credentials, type password/card/CVC/code, or accept one in chat)."
 )
 
 
@@ -1005,10 +989,10 @@ BROWSER_EXEC_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Python using the pre-imported browser helpers."},
-            "session": {"type": "string", "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session."},
+            "code": {"type": "string", "description": "Python using pre-imported browser helpers."},
+            "session": {"type": "string", "description": "Isolated browser session name (own daemon/browser for concurrent tasks). Reuse across related calls; omit for default."},
             "timeout_s": {"type": "integer", "default": _DEFAULT_TIMEOUT_S,
-                          "description": "Max seconds to wait for the code to finish.", "maximum": _MAX_TIMEOUT_S},
+                          "description": "Timeout in seconds.", "maximum": _MAX_TIMEOUT_S},
         },
         "required": ["code"],
     },

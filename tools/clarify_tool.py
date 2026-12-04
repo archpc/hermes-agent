@@ -159,25 +159,14 @@ def check_clarify_requirements() -> bool:
 CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
-        "Ask the user one or more questions when you need a decision or feedback. "
-        "Pass every question "
-        "in `questions` — a single question is a "
-        "one-entry array, and several INDEPENDENT questions belong in ONE "
-        "call (one form beats a chain of clarify calls; if one answer would "
-        "change another question, ask separately). Per question: "
-        "single-select (put your recommended "
-        "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
-        "'Other' free-text row), multi-select (multi_select=true), or "
-        "open-ended (omit choices). Options go ONLY in `choices`, never "
-        "enumerated inside the question text (choices render as pickable "
-        "rows; options written into the question are dead prose the user "
-        "can't click). Result: {responses: [...], outcome} in question order. "
-        "Each response has status answered, skipped or unanswered "
-        "(user_response is null unless answered); outcome is submitted, "
-        "cancelled, timed_out or undelivered, with a notice saying why "
-        "when the wait ended without a submit. Prefer deciding "
-        "low-stakes questions yourself; don't use this for dangerous-command "
-        "confirmation (the terminal tool handles that)."
+        "Ask the user questions for a decision or feedback. "
+        "Put independent questions in ONE call (ask dependent ones separately). "
+        "Per question: single-select (recommended FIRST; UI auto-adds 'Other'), "
+        "multi-select (multi_select=true), or open-ended (omit choices). "
+        "Put options ONLY in `choices`, never in question text. "
+        "Returns {responses: [...], outcome} (status: answered/skipped/unanswered; "
+        "outcome: submitted/cancelled/timed_out/undelivered). "
+        "Decide low-stakes choices yourself; never use for dangerous-command confirmation (terminal handles that)."
     ),
     "parameters": {
         "type": "object",
@@ -187,10 +176,7 @@ CLARIFY_SCHEMA = {
                 "minItems": 1,
                 "maxItems": MAX_QUESTIONS,
                 "description": (
-                    "The question(s). Each: question text (options excluded), "
-                    "optional choices (recommended first; omit for free-text), "
-                    "optional multi_select. Responses come back in question "
-                    "order with the question text echoed."
+                    "Question(s): text (no options), optional choices (recommended first), optional multi_select."
                 ),
                 "items": {
                     "type": "object",

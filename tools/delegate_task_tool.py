@@ -29,8 +29,7 @@ def _build_top_level_description(*, independent_completions=None) -> str:
     if orchestration_available:
         restrictions_rule = (
             "- Children cannot call clarify, memory, or cronjob.\n"
-            f"- Children can themselves delegate while depth remains (max_spawn_depth={_get_max_spawn_depth()}); the "
-            "runtime derives this from depth automatically.\n"
+            f"- Children can delegate up to max_spawn_depth={_get_max_spawn_depth()}.\n"
         )
     else:
         restrictions_rule = "- Children cannot call delegate_task, clarify, memory, or cronjob.\n"
@@ -43,46 +42,32 @@ def _build_top_level_description(*, independent_completions=None) -> str:
 
 # The independent variant states the dispatch-time choice and its cost: a parent that meant to answer once but left
 # tasks ungrouped is woken per result and spends a filler turn on each.
-_DELIVERY_JOINED = " (one message per call)"
+_DELIVERY_JOINED = " (1 message/call)"
 _DELIVERY_INDEPENDENT = (
-    ", one message per `group`. Choose at dispatch: if you will respond only once ALL tasks are done, give every "
-    "task the same `group`; give a task its own `group` only when you will act on its result the moment it lands, "
-    "because each separate result re-enters alone and costs a turn"
+    ", 1 message per `group` (share `group` to wait for all; separate `group` only to act immediately, as each wakes a turn)"
 )
 
 _DESCRIPTION_DELIVERY = (
-    "Sessions without a later-result consumer (including one-shot CLI and cron) join parallel children "
-    "and return results in this tool call. "
-    "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
-    "as a new message when subagents finish{delivery}. Background results are delivered only "
-    "BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never "
-    "wait or poll on transcripts, artifact files, or CI for a child.\n\n"
+    "One-shot/cron sessions join children and return in this call. "
+    "Otherwise runs in background: results arrive BETWEEN turns{delivery}. "
+    "Finish independent work, give a 1-line status, and END YOUR TURN; never wait or poll on transcripts, artifacts, or CI.\n\n"
 )
 _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
 _DESCRIPTION_HEAD = (
-    "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final "
-    "summary returns to you.\n\n"
+    "Spawn isolated subagents with their own conversation, terminal, and toolset. "
+    "Only each child's final summary returns.\n\n"
     + _DESCRIPTION_DELIVERY +
-    "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
-    "DO NOT USE FOR (use these instead):\n"
-    "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
-    "- A single tool call -> call the tool directly\n"
-    "- Tasks needing user interaction -> subagents cannot ask questions\n"
-    "- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, "
-    "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
-    "'interrupted' completion with partial output.\n\n"
+    "USE FOR: reasoning-heavy subtasks, context-flooding work, or parallel streams.\n"
+    "DO NOT USE FOR: mechanical multi-step work (use execute_code), single tool calls, user interaction, "
+    "or durable work surviving this session (use cronjob or terminal(background=True, notify=True, "
+    "persist_on_release=True); /stop, /new, or exit halts children).\n\n"
     "RULES:\n"
-    "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
-    "output language, tone, or style (e.g. \"respond in Chinese\").\n"
-    "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or "
-    "\"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a "
-    "verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation "
-    "succeeded.\n"
-    "- Children cannot close tracked work: a child asked to close it returns findings instead; "
-    "the parent applies the transition.\n"
+    "- Children know nothing of this conversation: pass all needed context (including output language/style).\n"
+    "- Summaries are SELF-REPORTS, not verified facts: for external side effects, require a verifiable handle (URL/ID/path) and verify yourself.\n"
+    "- Children cannot close tracked work (they return findings; parent applies transitions).\n"
 )
 _DESCRIPTION_TAIL = (
-    "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
+    "- Children inherit parent model unless overridden in config.yaml."
 )
 
 def _build_dynamic_schema_overrides() -> dict:
@@ -125,8 +110,8 @@ DELEGATE_TASK_SCHEMA = {
     # _build_dynamic_schema_overrides() so the model sees the user's actual max_concurrent_children / max_spawn_depth.
     # Lazy (not at import) so cli.CLI_CONFIG isn't forced to load before the test conftest redirects HERMES_HOME.
     "description": (
-        "Spawn one or more subagents in isolated contexts. "
-        "Description is rebuilt at every get_definitions() call to reflect the user's current delegation limits."
+        "Spawn isolated subagents (rebuilt at get_definitions()). "
+        "Summaries are self-reports; verify external side effects and never poll."
     ),
     "parameters": {
         "type": "object",
@@ -144,34 +129,25 @@ DELEGATE_TASK_SCHEMA = {
                     "properties": {
                         "goal": _p(
                             "string",
-                            "What this subagent should accomplish. Be specific and self-contained.",
+                            "Specific, self-contained task goal.",
                         ),
                         "context": _p(
                             "string",
-                            "Background THIS child needs: file paths, error messages, constraints. Each child "
-                            "sees only its own context — repeat shared background in every task that needs it.",
+                            "Background for this child (paths, errors, constraints); children are isolated so repeat shared info.",
                         ),
                         "output_schema": _p(
                             "object",
-                            "JSON Schema this child's final answer must validate against (told to the "
-                            "child up front; parent validates with one bounded correction retry; result gains "
-                            "schema_valid, plus schema_errors on failure — the child's raw text is still returned "
-                            "as summary, never discarded). Keep it forgiving — require only fields you will read.",
+                            "JSON Schema for final answer (1 validation retry; sets schema_valid/schema_errors; raw summary always returned).",
                         ),
                         "images": _p(
                             "array",
-                            "Images this child must SEE: local file paths or http(s) URLs — e.g. a "
-                            "screenshot the user sent, a design mock, a chart. Vision-capable children receive the "
-                            "pixels on their first turn; non-vision children get path hints for vision_analyze. Text "
-                            "files do NOT belong here — put paths in 'context' instead.",
+                            "Images for child to SEE: local paths or http(s) URLs (not text files—use 'context').",
                             items={"type": "string"},
                             maxItems=_MAX_TASK_IMAGES,
                         ),
                         "group": _p(
                             "string",
-                            "Result-delivery bucket. Tasks sharing a group return together in ONE message once all of "
-                            "them finish; a task with its own group returns alone when it finishes. Does not order "
-                            "execution; if B needs A's output, dispatch B after A returns.",
+                            "Delivery bucket: shared group returns together in 1 message; unique returns alone. No execution ordering.",
                         ),
                         "skills": _p(
                             "array",
@@ -182,28 +158,21 @@ DELEGATE_TASK_SCHEMA = {
                     "required": ["goal"],
                 },
                 "description": (
-                    "One entry per subagent; several run in parallel. The user sets the entry limit with "
-                    "delegation.max_concurrent_children. Required when spawning."
+                    "Subagent tasks (parallel; limit set by delegation.max_concurrent_children). Required when spawning."
                 ),
             },
             # `background` (bool) is also accepted — DEPRECATED, ignored: top-level
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
                 "string",
-                "Live control of running children: "
-                "'list' = ids/goals/status/transcripts; 'steer' = queue "
-                "course-correction text into one child without stopping it; 'stop' = end one child "
-                "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
-                "Control actions return immediately; tasks are ignored unless spawning.",
+                "Control: 'list' (status/transcripts), 'steer' (mid-run correction), "
+                "'stop' (end early), 'continue' (resume finished child). Ignores tasks.",
                 enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "Required for steer/stop/continue."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
-                "For 'continue': the child's next instruction.",
+                "Required for steer (delivered to the child as a user message after its current tool calls) and continue (next instruction).",
             ),
         },
         "required": [],

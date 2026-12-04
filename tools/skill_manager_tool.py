@@ -844,18 +844,13 @@ def skill_manage(
 
 def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
     return (
-        "Create, update or delete skills: your procedural memory for recurring "
-        "tasks. The operations apply atomically — any failure rolls "
-        "every touched skill back. Ops: create (lands in "
-        "the profile's skills directory or configured skills.create_dir; must precede that skill's other "
-        "ops), patch (targeted old_string/new_string fix — preferred), "
-        "write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. "
-        f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
-        "the category name (the index shows it). Write lessons, not logs: "
-        "imperative rule + why, no PR numbers/dates/incident narration, one "
-        "rule per lesson, references/ named by topic (extend before adding). "
-        "skill_view() shows format conventions."
+        "Create, update, or delete skills (procedural memory). "
+        "Ops apply atomically (failure rolls back all). "
+        "Ops: create (to profile skills dir or skills.create_dir; must precede other ops on skill), "
+        "patch (old_string/new_string — preferred), write_file/remove_file (supporting files), "
+        "delete (sole op). Existing skills edited in place. "
+        f"Description: <={desc_limit}c, 'Use when <trigger>. <behavior>.', no category. "
+        "Lessons: rule + why; no logs/dates/PRs; topic-named references/. See skill_view()."
     )
 
 
@@ -868,13 +863,13 @@ def _skill_manage_schema_overrides() -> dict | None:
 
 _NAME = {"type": "string"}
 _OLD_STRING = {"type": "string",
-               "description": "Text to find (same matching semantics as the patch tool)."}
-_NEW_STRING = {"type": "string", "description": "Replacement; empty string deletes the match."}
+               "description": "Exact text to find (patch semantics)."}
+_NEW_STRING = {"type": "string", "description": "Replacement (empty deletes)."}
 _FILE_PATH = {
     "type": "string",
     "description": (
-        "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading "
-        "slash, never absolute; first segment references/, templates/, scripts/, or assets/."
+        "Relative path (references/, templates/, scripts/, assets/), "
+        "e.g. 'references/api.md'; never absolute."
     ),
 }  # stated once (write_file); patch/remove_file point at it
 
@@ -898,45 +893,41 @@ SKILL_MANAGE_SCHEMA = {
         "properties": {
             "operations": {
                 "type": "array",
-                "description": (
-                    "Ordered ops (a single edit is a list of one); each names its target skill (lowercase, hyphens/underscores, "
-                    "max 64 chars). Each action is its own shape; another action's text slot is invalid."
-                ),
+                "description": "Ordered ops (1-item list for single edit); target skill <=64c [a-z0-9._-].",
                 # Per-action branches, not one flat union: with one object holding content /
                 # new_string / file_content side by side, a 27B model that just used write_file
                 # kept emitting file_content on create and the whole batch rolled back (#112677).
                 "items": {"anyOf": [
                     _op_schema("create", {
                         "content": {"type": "string",
-                                    "description": "Full SKILL.md text (YAML frontmatter + markdown body)."},
+                                    "description": "Full SKILL.md (YAML frontmatter + body)."},
                         "category": {"type": "string",
-                                     "description": "Optional category subdir (e.g. 'devops')."},
+                                     "description": "Category subdir (e.g. 'devops')."},
                     }, ("content",)),
                     _op_schema("patch", {
                         "old_string": _OLD_STRING, "new_string": _NEW_STRING,
                         "replace_all": {"type": "boolean",
                                         "description": "Replace all occurrences.", "default": False},
                         "file_path": {"type": "string",
-                                      "description": "Optional supporting file (write_file's shape); default SKILL.md."},
+                                      "description": "Supporting file; default SKILL.md."},
                     }, ("old_string", "new_string")),
                     _op_schema("patch", {
                         "content": {"type": "string",
-                                    "description": "Full SKILL.md rewrite (REPLACES the whole file; last resort — read it via skill_view() first)."},
+                                    "description": "Full SKILL.md rewrite (last resort; read via skill_view() first)."},
                     }, ("content",)),
                     _op_schema("write_file", {
                         "file_path": _FILE_PATH,
-                        "file_content": {"type": "string", "description": "Full text of the supporting file."},
+                        "file_content": {"type": "string", "description": "Supporting file text."},
                     }, ("file_path", "file_content")),
                     _op_schema("remove_file", {
-                        "file_path": {"type": "string", "description": "Supporting file (write_file's shape)."},
+                        "file_path": {"type": "string", "description": "Relative supporting file path."},
                     }, ("file_path",)),
                     # `absorbed_into` stays in the delete shape: with additionalProperties:false a
                     # grammar-constrained backend would otherwise strip it and the curator's
                     # consolidation delete guard would fail-close every consolidation.
                     _op_schema("delete", {
                         "absorbed_into": {"type": "string",
-                                          "description": "Curator consolidation only: umbrella skill "
-                                                         "that absorbed this one (must exist)."},
+                                          "description": "Curator consolidation: existing umbrella skill."},
                     }, ()),
                 ]},
             },

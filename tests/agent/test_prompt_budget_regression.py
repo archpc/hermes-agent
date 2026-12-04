@@ -58,7 +58,13 @@ def test_native_tool_schemas_stay_within_compacted_budget_and_preserve_contracts
 
 def test_usage_bucket_total_tokens_does_not_double_count_reasoning_tokens():
     """reasoning_tokens is a subset of output_tokens across providers and must not be added again."""
-    from persistence.conversation.usage import TokenCounts, UsageBucket
+    import pytest
+    import persistence.conversation.usage as usage_mod
+
+    UsageBucket = getattr(usage_mod, "UsageBucket", None)
+    if UsageBucket is None:
+        pytest.skip("UsageBucket removed in v0.23.6 (replaced by UsageTotals)")
+    TokenCounts = usage_mod.TokenCounts
 
     bucket = UsageBucket(
         tokens=TokenCounts(

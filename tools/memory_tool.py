@@ -373,27 +373,14 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
 MEMORY_SCHEMA = {
     "name": "memory",
     "description": (
-        "Save durable facts to persistent memory that survive across sessions. Memory is "
-        "injected into every future turn, so keep entries compact and high-signal.\n\n"
-        "HOW: make ALL your changes to one target in ONE call via an 'operations' array (each "
-        "item: {action, content?, old_text?}). The batch applies atomically and the char limit is "
-        "checked only on the FINAL result — so a single call can remove/patch stale entries "
-        "to free room AND add new ones, even when an add alone would overflow. The response "
-        "reports current/limit chars and confirms completion; one batch call finishes the "
-        "update, so don't repeat it.\n\n"
-        "WHEN: only for facts that apply to EVERY session regardless of task: who the user "
-        "is, stable environment facts, standing conventions with no task home. Anything "
-        "learned while doing a task (procedures, pitfalls, and the user's preferences and "
-        "corrections for that kind of work) belongs in the task's skill via skill_manage, "
-        "where it loads only when relevant; memory is injected into every turn and must "
-        "stay small.\n\n"
-        "IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that "
-        "removes or shortens enough stale entries and adds the new one together.\n\n"
-        "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-        "notes (environment, conventions, tool quirks, lessons).\n\n"
-        "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "
-        "completed-work logs, temporary TODO state (use session_search for those). Reusable "
-        "procedures belong in a skill, not memory."
+        "Save durable facts to persistent memory across sessions. Injected every turn, so keep compact.\n\n"
+        "HOW: send ALL changes for one target in ONE `operations` call ({action, content?, old_text?}). "
+        "Atomic; char limit checked on FINAL state (remove/patch stale + add new together). One call completes update.\n\n"
+        "WHEN: cross-session facts only (user identity, stable env, conventions). "
+        "Task procedures/pitfalls/prefs belong in skills via skill_manage.\n\n"
+        "IF FULL: reissue ONE batch removing/shortening stale entries with the add.\n\n"
+        "TARGETS: 'user' = user profile (name, role, prefs, style). 'memory' = agent notes (env, conventions, quirks, lessons).\n\n"
+        "SKIP: trivial/re-discoverable facts, raw dumps, progress/logs/TODOs (use session_search), procedures."
     ),
     # Each field is advertised once, inside operations[]. The handler still ACCEPTS the
     # top-level single-op shape (action/content/old_text) and the new_text alias: models
@@ -404,28 +391,22 @@ MEMORY_SCHEMA = {
             "target": {
                 "type": "string",
                 "enum": ["memory", "user"],
-                "description": "Which memory store: 'memory' for personal notes, 'user' for user profile."
+                "description": "Store: 'memory' (agent notes) or 'user' (user profile)."
             },
             "operations": {
                 "type": "array",
-                "description": (
-                    "Changes applied atomically in one call against the final char budget; "
-                    "a single change is a one-item list."
-                ),
+                "description": "Atomic batch checked against final char budget (1-item list for single change).",
                 "items": {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["add", "patch", "remove"]},
                         "content": {
                             "type": "string",
-                            "description": ("Required for 'add' and 'patch'. For 'add', the new entry. For 'patch', "
-                                            "the text that replaces old_text; the rest of the entry is kept."),
+                            "description": "For 'add' (new entry) and 'patch' (replaces old_text).",
                         },
                         "old_text": {
                             "type": "string",
-                            "description": ("REQUIRED for 'patch' and 'remove': text from one entry. 'patch' replaces "
-                                            "exactly this span (it must occur once in the entry); 'remove' deletes the "
-                                            "whole entry. Omit for 'add'."),
+                            "description": "For 'patch' (unique span to replace) and 'remove' (matches entry to delete). Omit for 'add'.",
                         },
                     },
                     "required": ["action"],
@@ -440,11 +421,10 @@ MEMORY_SCHEMA = {
 
 # Schema text when only one built-in store is enabled: (target description, TARGETS replacement).
 _SINGLE_TARGET_TEXT = {
-    ("memory",): ("The enabled built-in store: 'memory' for personal notes.",
-                  "TARGET: only 'memory' is enabled for personal notes (environment, conventions, "
-                  "tool quirks, lessons)."),
-    ("user",): ("The enabled built-in store: 'user' for user profile.",
-                "TARGET: only 'user' is enabled for user profile facts (name, role, preferences, style).")}
+    ("memory",): ("Store: 'memory' (agent notes).",
+                  "TARGET: only 'memory' is enabled for agent notes (env, conventions, quirks, lessons)."),
+    ("user",): ("Store: 'user' (user profile).",
+                "TARGET: only 'user' is enabled for user profile (name, role, prefs, style).")}
 
 
 def _build_memory_schema_overrides() -> dict[str, Any]:
@@ -458,8 +438,8 @@ def _build_memory_schema_overrides() -> dict[str, Any]:
     if narrowed := _SINGLE_TARGET_TEXT.get(tuple(targets)):
         target_schema["description"], replacement = narrowed
         description = description.replace(
-            "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
-            "notes (environment, conventions, tool quirks, lessons).", replacement)
+            "TARGETS: 'user' = user profile (name, role, prefs, style). 'memory' = agent notes (env, conventions, quirks, lessons).",
+            replacement)
     return {"description": description, "parameters": parameters}
 
 

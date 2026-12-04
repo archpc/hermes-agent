@@ -845,19 +845,13 @@ def _get_execution_mode() -> str:
 
 # Per-tool documentation lines for the execute_code description, in canonical display order.
 _TOOL_DOC_LINES = [
-    ("web_search", "  web_search(query: str, limit: int = 5)\n"
-     "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
-    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None)\n"
-     "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
-     "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
-    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n"
-     "    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}"),
-    ("write_file", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
-    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n"
-     "    target=\"content\" returns {\"matches\": [{\"path\", \"line\", \"content\"}]}; target=\"files\" returns {\"files\": [path]}"),
+    ("web_search", "  web_search(query: str, limit: int = 5) -> {\"data\":{\"web\":[{\"url\",\"title\",\"description\"}]}}"),
+    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None) -> {\"results\":[{\"url\",\"title\",\"content\",\"error\"}]} (markdown; >15000 truncated, full path in footer)"),
+    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000) -> {\"content\",\"text\" (no line numbers),\"total_lines\"} (1-indexed)"),
+    ("write_file", "  write_file(path: str, content: str) (overwrites; existing file must be read_file'd first)"),
+    ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\") -> {\"matches\":[...]} (target=\"content\") | {\"files\":[path]} (target=\"files\")"),
     ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)"),
-    ("terminal", "  terminal(command: str, timeout=None, workdir=None)\n"
-     "    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
+    ("terminal", "  terminal(command: str, timeout=None, workdir=None) -> {\"output\",\"exit_code\"} (fg only)"),
 ]
 
 
@@ -871,41 +865,23 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         mode = _get_execution_mode()
     tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
     if mode == "strict":
-        cwd_note = (
-            "Scripts run in their own temp dir, not the session's CWD — pass "
-            "absolute paths for any file that lives outside the session's "
-            "working directory, or use terminal()/read_file() to reach it."
-        )
+        cwd_note = "Runs in temp dir, not session CWD; use absolute paths for external files or terminal()/read_file()."
     else:
-        cwd_note = (
-            "Scripts run in the session's working directory. Interpreter: "
-            "the project's activated venv/conda python when one is active "
-            "(VIRTUAL_ENV/CONDA_PREFIX — matches terminal()); otherwise "
-            "Hermes's own python (the common case — stdlib plus Hermes's "
-            "deps; check `import x` before relying on project packages)."
-        )
+        cwd_note = "Runs in session CWD using active venv/conda (matches terminal()) or Hermes python (check imports)."
     # Remote hosts that fail open to per-call are not worth schema words; the result's
     # `kernel` field tells the truth per call.
     # Session kernels are always on (kernel_mode retired in #96787): persistence is part of the tool's one
     # description, not a bolt-on paragraph behind a dead conditional.
     description = (
-        "Run Python that calls Hermes tools programmatically. Use when you "
-        "need 3+ tool calls with logic between them: filtering/reducing "
-        "large outputs before they enter context, branching, or loops "
-        "(N pages/files, retry on failure). Use normal tool calls for "
-        "single calls, results you must reason over in full, or anything needing user interaction.\n\n"
-        "Calls run in a persistent session kernel: variables, imports, and "
-        "loaded data survive across execute_code calls, so build on earlier "
-        "work instead of re-loading it. A timed-out or interrupted call loses that state.\n\n"
-        "Available via `from hermes_tools import ...` (each returns a dict):\n\n"
+        "Run Python that calls Hermes tools programmatically. Use for 3+ chained/looped/filtered calls; "
+        "use normal tools for single calls, full reasoning, or user interaction.\n\n"
+        "Persistent kernel: variables, imports, and loaded data survive across calls (lost on timeout/interrupt).\n\n"
+        "`from hermes_tools import ...` (each returns dict):\n"
         f"{tool_lines}\n\n"
-        "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
-        "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
+        "Limits: 5m timeout, max 50 calls; stdout >50KB head/tail inline (full saved to file). "
         f"{cwd_note}\n\n"
-        "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
-        "json_parse(text) — tolerant "
-        "json.loads for terminal() output; shell_quote(s) — shlex.quote for "
-        "dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
+        "Helpers (`from hermes_tools import json_parse, shell_quote, retry`): "
+        "json_parse(text), shell_quote(s), retry(fn, max_attempts=3, delay=2)."
     )
     return {
         "name": "execute_code",
@@ -914,9 +890,8 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
             "type": "object",
             "properties": {
                 "code": {"type": "string",
-                         "description": "Python code to execute; print your final result to stdout."},
-                "reset": {"type": "boolean", "description": (
-                    "Discard the kernel's persistent state and start fresh before running this code.")},
+                         "description": "Python code; print final result."},
+                "reset": {"type": "boolean", "description": "Reset kernel state first."},
             },
             "required": ["code"],
         },
