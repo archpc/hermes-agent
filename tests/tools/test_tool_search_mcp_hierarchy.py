@@ -108,3 +108,109 @@ def test_bm25_recall_preserved_for_collapsed_mcp_servers():
     assert "mcp__reatest__inspect_macho" in hits_macho
     assert "mcp__reatest__start_frida_session" in hits_frida
     assert "mcp__reatest__list_adb_devices" in hits_adb
+
+
+def test_threshold_boundary_ten_stays_expanded_eleven_auto_collapses():
+    from tools.tool_search_catalog import MCP_AUTO_SUMMARY_THRESHOLD, build_catalog_listing_with_form
+
+    assert MCP_AUTO_SUMMARY_THRESHOLD == 10
+    ten_defs = _register_mcp(
+        "tenmcp",
+        [(f"op_{i:02d}", f"Run tenmcp operation {i}.") for i in range(10)],
+    )
+    text_10, form_10 = build_catalog_listing_with_form(ten_defs, max_tokens=4000)
+    assert text_10 is not None and form_10 == "full"
+    assert "mcp__tenmcp__op_00" in text_10
+
+    eleven_defs = _register_mcp(
+        "elevenmcp",
+        [(f"op_{i:02d}", f"Capture virtual machine snapshot {i}.") for i in range(11)],
+    )
+    text_11, form_11 = build_catalog_listing_with_form(eleven_defs, max_tokens=4000)
+    assert text_11 is not None and form_11 == "groups"
+    assert "elevenmcp (11 tools — names not listed; domains:" in text_11
+    assert "mcp__elevenmcp__op_00" not in text_11
+
+
+def test_non_mcp_plugin_group_over_ten_tools_does_not_auto_collapse():
+    from tools.registry import registry
+    from tools.tool_search_catalog import build_catalog_listing_with_form
+
+    defs = []
+    for i in range(15):
+        name = f"bigplugin_action_{i:02d}"
+        td = _td(name, f"Perform plugin action {i}.")
+        registry.register(name=name, handler=lambda args, **kw: "{}", schema=td, toolset="bigplugin")
+        defs.append(td)
+
+    text, form = build_catalog_listing_with_form(defs, max_tokens=4000)
+    assert text is not None and form == "full"
+    assert "bigplugin tools (15):" in text
+    assert "- bigplugin_action_00: Perform plugin action 0." in text
+
+
+def test_domain_keywords_exclude_label_and_generic_verbs_with_lex_tiebreak():
+    from tools.tool_search_catalog import _extract_domain_keywords, build_catalog_listing_with_form
+
+    specs = [
+        ("get_alpha", "Get alpha record."),
+        ("list_beta", "List beta record."),
+        ("set_gamma", "Set gamma record."),
+        ("get_delta", "Get delta record."),
+        ("list_epsilon", "List epsilon record."),
+        ("set_zeta", "Set zeta record."),
+        ("get_eta", "Get eta record."),
+        ("list_theta", "List theta record."),
+        ("get_iota", "Get iota record."),
+        ("list_kappa", "List kappa record."),
+        ("set_parallels", "Set parallels record."),
+    ]
+    defs = _register_mcp("parallels", specs)
+    text, form = build_catalog_listing_with_form(defs, max_tokens=4000)
+    assert text is not None and form == "groups"
+    # Server label ("parallels") and generic verbs ("get", "list", "set") must be excluded
+    # from the extracted domain keywords, and equal-frequency ties break lexicographically.
+    kw = _extract_domain_keywords(
+        "parallels",
+        [(f"mcp__parallels__{n}", d) for n, d in specs],
+    )
+    assert "parallels" not in kw
+    assert not any(v in kw for v in ("get", "list", "set"))
+    assert kw[0] == "record"
+    assert kw[1:] == sorted(kw[1:])
+    assert len(kw) <= 8
+
+
+def test_collapsed_mcp_tools_still_describe_and_resolve():
+    import json
+    from tools.deferral import (
+        dispatch_tool_describe,
+        dispatch_tool_search,
+        resolve_underlying_call,
+    )
+
+    specs = [
+        ("inspect_macho", "Inspect Mach-O headers and load commands."),
+        ("decompile_binary", "Decompile a native binary function."),
+    ] + [(f"aux_helper_{i:02d}", f"Auxiliary helper {i}.") for i in range(12)]
+    defs = _register_mcp("reatest_e2e", specs)
+
+    search_res = json.loads(dispatch_tool_search(
+        {"queries": ["macho headers"], "limit": 5},
+        current_tool_defs=defs,
+    ))
+    assert "mcp__reatest_e2e__inspect_macho" in search_res["results"][0]["matches"]
+
+    describe_res = json.loads(dispatch_tool_describe(
+        {"names": ["mcp__reatest_e2e__inspect_macho"]},
+        current_tool_defs=defs,
+    ))
+    assert "mcp__reatest_e2e__inspect_macho" in describe_res["tools"]
+
+    resolved_name, resolved_args, err = resolve_underlying_call({
+        "name": "mcp__reatest_e2e__inspect_macho",
+        "arguments": {},
+    })
+    assert err is None
+    assert resolved_name == "mcp__reatest_e2e__inspect_macho"
+    assert resolved_args == {}
