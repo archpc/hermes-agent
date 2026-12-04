@@ -1135,6 +1135,32 @@ def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRAT
     return prune_idle_entries(root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), log_file)
 
 
+def promote_scratch_entry(
+    entry_name: str,
+    *,
+    scratch: Path | None = None,
+    artifacts_root: Path | None = None,
+    dest_name: str | None = None,
+    category: str = "evidence",
+    overwrite: bool = False,
+    allow_external_symlinks: bool = False,
+) -> dict[str, object]:
+    """Promote a nonreproducible entry from ``<home>/cache/scratch`` to ``<home>/artifacts/``
+    with SHA-256 verification and ``PROVENANCE.json`` + ``MANIFEST.sha256``."""
+    from hermes_constants_scratch import promote_scratch_entry as _promote
+
+    root = scratch if scratch is not None else get_scratch_dir(prune=False)
+    return _promote(
+        root,
+        entry_name,
+        artifacts_root=artifacts_root,
+        dest_name=dest_name,
+        category=category,
+        overwrite=overwrite,
+        allow_external_symlinks=allow_external_symlinks,
+    )
+
+
 def _prune_scratch_dir_once(scratch: Path) -> None:
     global _scratch_pruned_once
     if _scratch_pruned_once:

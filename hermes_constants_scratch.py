@@ -12,12 +12,15 @@ registries Hermes writes, not from a marker file a lane must remember to drop.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -546,3 +549,134 @@ def _prune_idle_entries(
         removed += 1
     release_git_worktrees(repos)
     return removed
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def promote_scratch_entry(
+    scratch_root: Path,
+    entry_name: str,
+    artifacts_root: Path | None = None,
+    *,
+    dest_name: str | None = None,
+    category: str = "evidence",
+    overwrite: bool = False,
+    allow_external_symlinks: bool = False,
+) -> dict[str, object]:
+    """Promote a nonreproducible scratch file or directory to durable ``<home>/artifacts/``.
+
+    Stages into a temporary directory, checks symlinks, preserves mtimes, verifies
+    SHA-256 of every regular file, writes ``PROVENANCE.json`` + ``MANIFEST.sha256``,
+    and atomically moves into ``<artifacts_root>/<bundle_name>``. Fails closed on
+    collision (unless *overwrite=True*), external symlinks (unless
+    *allow_external_symlinks=True*), or hash mismatch without leaving partial output
+    or deleting the source.
+    """
+    if not entry_name or "/" in entry_name or "\\" in entry_name or entry_name in {".", ".."}:
+        raise ValueError(f"Invalid scratch entry name: {entry_name!r}")
+    src = scratch_root / entry_name
+    if not src.exists() and not src.is_symlink():
+        raise FileNotFoundError(f"Scratch entry not found: {src}")
+
+    target_root = artifacts_root if artifacts_root is not None else (scratch_root.parent.parent / "artifacts")
+    bundle_name = dest_name or entry_name
+    if not bundle_name or "/" in bundle_name or "\\" in bundle_name or bundle_name in {".", ".."}:
+        raise ValueError(f"Invalid destination bundle name: {bundle_name!r}")
+    target_root.mkdir(parents=True, exist_ok=True)
+    bundle_dir = target_root / bundle_name
+    if bundle_dir.exists() and not overwrite:
+        raise FileExistsError(f"Destination bundle already exists: {bundle_dir}")
+
+    src_stat = os.lstat(src)
+    src_real = os.path.realpath(src)
+    external_symlinks: list[dict[str, str]] = []
+
+    def _check_symlink(link_path: Path, rel_name: str) -> None:
+        target = os.readlink(link_path)
+        resolved = os.path.realpath(link_path)
+        if not (resolved == src_real or resolved.startswith(src_real + os.sep)):
+            if not allow_external_symlinks:
+                raise ValueError(f"External symlink rejected during promotion: {rel_name} -> {target}")
+            external_symlinks.append({"path": rel_name, "target": target})
+
+    if src.is_symlink():
+        _check_symlink(src, entry_name)
+    elif src.is_dir():
+        for root, dirs, filenames in os.walk(src):
+            for name in sorted(dirs) + sorted(filenames):
+                p = Path(root) / name
+                if p.is_symlink():
+                    _check_symlink(p, p.relative_to(src).as_posix())
+
+    files_meta: dict[str, dict[str, object]] = {}
+    manifest_lines: list[str] = []
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".tmp-promote-{bundle_name}-", dir=target_root))
+    try:
+        dst = stage_dir / entry_name
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dst, symlinks=True)
+            for root, _dirs, filenames in os.walk(src):
+                for fn in sorted(filenames):
+                    sp = Path(root) / fn
+                    if sp.is_symlink():
+                        continue
+                    rel = sp.relative_to(src).as_posix()
+                    dp = dst / rel
+                    sh = _sha256_file(sp)
+                    dh = _sha256_file(dp)
+                    if sh != dh:
+                        raise RuntimeError(f"SHA-256 mismatch promoting {sp} -> {dp}")
+                    st = os.lstat(sp)
+                    files_meta[rel] = {
+                        "bytes": st.st_size,
+                        "mtime": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat(),
+                        "sha256": dh,
+                    }
+                    manifest_lines.append(f"{dh}  {entry_name}/{rel}")
+        else:
+            shutil.copy2(src, dst, follow_symlinks=False)
+            if not src.is_symlink():
+                sh = _sha256_file(src)
+                dh = _sha256_file(dst)
+                if sh != dh:
+                    raise RuntimeError(f"SHA-256 mismatch promoting {src} -> {dst}")
+                files_meta[entry_name] = {
+                    "bytes": src_stat.st_size,
+                    "mtime": datetime.fromtimestamp(src_stat.st_mtime, tz=UTC).isoformat(),
+                    "sha256": dh,
+                }
+                manifest_lines.append(f"{dh}  {entry_name}")
+
+        provenance = {
+            "promoted_at": datetime.now(tz=UTC).isoformat(),
+            "category": category,
+            "source_path": os.fspath(src),
+            "source_mtime": datetime.fromtimestamp(src_stat.st_mtime, tz=UTC).isoformat(),
+            "dest_path": os.fspath(bundle_dir / entry_name),
+            "file_count": len(files_meta),
+            "total_bytes": sum(int(m["bytes"]) for m in files_meta.values()),
+            "external_symlinks": external_symlinks,
+            "files": files_meta,
+        }
+        (stage_dir / "MANIFEST.sha256").write_text(
+            "\n".join(manifest_lines) + ("\n" if manifest_lines else ""), encoding="utf-8"
+        )
+        (stage_dir / "PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir)
+        os.replace(stage_dir, bundle_dir)
+        return provenance
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
