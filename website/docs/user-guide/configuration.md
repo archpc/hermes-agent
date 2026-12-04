@@ -1128,6 +1128,18 @@ You can also list gitignored files to copy into worktrees via `.worktreeinclude`
 node_modules/
 ```
 
+## Cross-Session Coordination
+
+Hermes can hold cooperative resource claims so two sessions working in the same checkout do not overwrite each other's files or run commands in the same working directory. Claims live in `coordination.db` under your Hermes home, are released when the owning session ends, and are recovered from process liveness plus a TTL. No background daemon runs.
+
+```yaml
+coordination:
+  enabled: true             # default; false disables the claim tools and write/terminal ownership checks
+  claim_ttl_seconds: 900    # lease length; a claim whose heartbeat is older than this is reclaimable
+```
+
+Enforcement is at the Hermes tool boundary (`write_file`, `patch`, and the terminal working directory) and on explicit integration release. It is not OS-level confinement: arbitrary shell commands, direct SQLite writers, and processes outside Hermes are unaffected. A linked worktree is claimed by its first writer, and delegated children inherit the parent's ownership.
+
 ## Context Compression
 
 Hermes automatically compresses long conversations to stay within your model's context window. The compression summarizer is a separate LLM call — you can point it at any provider or endpoint.

@@ -1839,6 +1839,14 @@ DEFAULT_CONFIG = {
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
+    # Cross-session coordination (hermes_cli/coordination.py): G2 resource claims and
+    # minimal G4 integration serialization. One SQLite file under HERMES_HOME
+    # (coordination.db), CAS claims with TTL + pid-liveness recovery; no daemon.
+    # Cooperative Hermes tool-boundary enforcement, not OS confinement.
+    "coordination": {
+        "enabled": True,
+        "claim_ttl_seconds": 900,
+    },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.

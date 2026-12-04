@@ -51,6 +51,8 @@ _HERMES_CORE_TOOLS = [
     "kanban_comment", "kanban_create", "kanban_link",
     "kanban_unblock",
     "kanban_attach", "kanban_attach_url", "kanban_attachments",
+    # Cross-session coordination (hermes_cli/coordination.py), gated by coordination.enabled.
+    "coord_claim", "coord_release", "coord_heartbeat", "coord_status",
     "computer_use",
     # Service-gated connector account status and authorization links.
     "manage_connections",
@@ -179,6 +181,12 @@ TOOLSETS = {
         "block for human input, heartbeat during long ops, comment on threads, attach "
         "files, and (for orchestrators) list, unblock, and fan out tasks.",
         [t for t in _HERMES_CORE_TOOLS if t.startswith("kanban_")],
+    ),
+    "coordination": _ts(
+        "Cross-session coordination — G2 resource claims (exclusive ownership of shared "
+        "paths and linked worktrees) and minimal G4 integration serialization with "
+        "fail-closed merge evidence. Active when coordination.enabled (default true).",
+        [t for t in _HERMES_CORE_TOOLS if t.startswith("coord_")],
     ),
     "discord": _ts("Discord read and participate tools (fetch messages, search members, create threads)", ["discord"]),
     "discord_admin": _ts("Discord server management (list channels/roles, pin messages, assign roles)", ["discord_admin"]),
@@ -667,6 +675,7 @@ CONFIGURABLE_TOOLSETS = [
     ("context_engine",  "🧩 Context Engine",            "runtime tools from the active context engine"),
     ("session_search",  "🔎 Session Search",            "search past conversations"),
     ("connections",     "🔌 Connections",               "remote connector tools and account authorization"),
+    ("coordination",    "🔒 Cross-Session Coordination", "coord_claim, coord_release, coord_heartbeat, coord_status"),
     ("clarify",         "❓ Clarifying Questions",      "clarify"),
     ("delegation",      "👥 Task Delegation",           "delegate_task"),
     ("cronjob",         "⏰ Cron Jobs",                 "create/list/update/pause/resume/run, with optional attached skills"),

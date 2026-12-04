@@ -30,7 +30,26 @@ def _format_uptime(uptime_s: float | None) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
-def _render_ps_text(snapshot: dict[str, Any], *, tree: bool = False) -> str:
+def _render_claims_lines(claims: list[dict[str, Any]]) -> list[str]:
+    lines = [f"Active claims ({len(claims)}):"]
+    if not claims:
+        lines.append("  (none)")
+        return lines
+    lines.append(f"  {'KIND':<12} {'OWNER':<22} {'PID':<8} {'STATUS':<16} RESOURCE")
+    for cl in claims:
+        status = cl.get("liveness") or ("live" if cl.get("live") else "stale")
+        pid_str = str(cl.get("owner_pid") or "-")
+        owner = str(cl.get("owner_session") or "")[:22]
+        kind = str(cl.get("kind") or "")[:12]
+        key = str(cl.get("resource_key") or "")
+        lines.append(f"  {kind:<12} {owner:<22} {pid_str:<8} {status:<16} {key}")
+    return lines
+
+
+def _render_ps_text(snapshot: dict[str, Any], *, tree: bool = False, claims_only: bool = False) -> str:
+    claims = snapshot.get("claims") or []
+    if claims_only:
+        return "\n".join(_render_claims_lines(claims))
     summary = snapshot.get("summary", {})
     procs = snapshot.get("processes", [])
     lines = [
@@ -42,26 +61,29 @@ def _render_ps_text(snapshot: dict[str, Any], *, tree: bool = False) -> str:
     ]
     if not procs:
         lines.append("  (none)")
-        return "\n".join(lines)
-    header = f"  {'ID':<22} {'PID':<8} {'SUBSYSTEM':<11} {'HEALTH':<13} {'RSS':<8} {'UPTIME':<9} COMMAND"
-    lines.append(header)
-    for p in procs:
-        flags = []
-        if p.get("orphan"):
-            flags.append("orphan")
-        if p.get("release_drift"):
-            flags.append("drift")
-        if p.get("outcome_uncertain"):
-            flags.append("uncertain")
-        flag_str = f" [{','.join(flags)}]" if flags else ""
-        pid_str = str(p.get("pid") or "-")
-        cmd = (p.get("command") or "")[:60]
-        lines.append(
-            f"  {p['id']:<22} {pid_str:<8} {p['subsystem']:<11} {p['health']:<13} "
-            f"{_format_bytes(p.get('rss_bytes')):<8} {_format_uptime(p.get('uptime_s')):<9} {cmd}{flag_str}"
-        )
-        if tree and p.get("descendants"):
-            lines.append(f"    └─ descendants: {', '.join(str(d) for d in p['descendants'])}")
+    else:
+        header = f"  {'ID':<22} {'PID':<8} {'SUBSYSTEM':<11} {'HEALTH':<13} {'RSS':<8} {'UPTIME':<9} COMMAND"
+        lines.append(header)
+        for p in procs:
+            flags = []
+            if p.get("orphan"):
+                flags.append("orphan")
+            if p.get("release_drift"):
+                flags.append("drift")
+            if p.get("outcome_uncertain"):
+                flags.append("uncertain")
+            flag_str = f" [{','.join(flags)}]" if flags else ""
+            pid_str = str(p.get("pid") or "-")
+            cmd = (p.get("command") or "")[:60]
+            lines.append(
+                f"  {p['id']:<22} {pid_str:<8} {p['subsystem']:<11} {p['health']:<13} "
+                f"{_format_bytes(p.get('rss_bytes')):<8} {_format_uptime(p.get('uptime_s')):<9} {cmd}{flag_str}"
+            )
+            if tree and p.get("descendants"):
+                lines.append(f"    └─ descendants: {', '.join(str(d) for d in p['descendants'])}")
+    if claims:
+        lines.append("")
+        lines.extend(_render_claims_lines(claims))
     return "\n".join(lines)
 
 
@@ -72,13 +94,14 @@ def cmd_ps(args) -> int:
     tree = bool(getattr(args, "tree", False))
     watch = bool(getattr(args, "watch", False))
     orphans = bool(getattr(args, "orphans", False))
+    claims_only = bool(getattr(args, "claims", False))
 
     while True:
         snap = list_processes(orphans_only=orphans)
         if use_json:
             print(json.dumps(snap, indent=2))
         else:
-            print(_render_ps_text(snap, tree=tree))
+            print(_render_ps_text(snap, tree=tree, claims_only=claims_only))
         if not watch:
             return 0
         try:
@@ -184,6 +207,7 @@ def build_ps_parsers(subparsers) -> None:
     ps_p.add_argument("--tree", action="store_true", help="Show verified descendant PIDs")
     ps_p.add_argument("--watch", action="store_true", help="Poll and refresh every 2s")
     ps_p.add_argument("--orphans", action="store_true", help="Show only orphaned processes")
+    ps_p.add_argument("--claims", action="store_true", help="Show active coordination resource claims")
     add_json_flag(ps_p, "Output process inventory as JSON")
     ps_p.set_defaults(func=cmd_ps)
 

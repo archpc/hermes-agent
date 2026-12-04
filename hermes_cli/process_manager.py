@@ -1029,6 +1029,12 @@ def list_processes(
     if orphans_only:
         records = [r for r in records if r["orphan"]]
     public = [_strip_internal(r) for r in records]
+    claims: list[dict[str, Any]] = []
+    try:
+        from hermes_cli.coordination import active_claims_ro
+        claims = active_claims_ro(hermes_home=home)
+    except Exception:
+        claims = []
     summary = {
         "total": len(public),
         "alive": sum(1 for r in public if r["alive"]),
@@ -1037,6 +1043,7 @@ def list_processes(
         "stale": sum(1 for r in public if r["stale"]),
         "unhealthy": sum(1 for r in public if r["alive"] and r["health"] in _UNHEALTHY_STATES),
         "release_drift": sum(1 for r in public if r["release_drift"]),
+        "claims": len(claims),
     }
     return {
         "generated_at": time.time(),
@@ -1044,6 +1051,7 @@ def list_processes(
         "hermes_home": str(home),
         "summary": summary,
         "processes": public,
+        "claims": claims,
     }
 
 

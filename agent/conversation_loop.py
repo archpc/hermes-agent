@@ -1855,6 +1855,16 @@ def run_conversation(
 
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
+    # G2 checkpoint: renew owned coordination claims so they do not expire under a
+    # live owner (fail-open).
+    try:
+        from hermes_cli import coordination
+        if coordination.enabled():
+            coordination.heartbeat_owned_claims(
+                coordination.session_identity(getattr(agent, "session_id", None))
+            )
+    except Exception:
+        pass
     turn_tool_tally.reset(agent)
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
