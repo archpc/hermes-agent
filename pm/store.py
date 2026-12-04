@@ -20,6 +20,8 @@ from pm.filesystem import inherit_parent_acl, is_junction, long_root, retry_held
 
 # Inert desktop metadata that must never decide a package's layout or digest.
 JUNK_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".localized"})
+# Positive ownership marker written into every store entry published by PM.
+MANAGED_MARKER = ".hermes-pm-managed"
 
 
 
@@ -384,6 +386,8 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
         dirnames[:] = descend
         for fname in filenames:
             path = Path(dirpath) / fname
+            if fname == MANAGED_MARKER and not path.is_symlink():
+                continue
             if skip_metadata and _is_os_metadata(path):
                 continue
             files.append((path.relative_to(root).as_posix(), path))
@@ -456,7 +460,7 @@ class Store:
             url, digest = artifact["url"], artifact["sha256"]
             entry_name = fetch_entry_name(digest)
             entry = self.entry(entry_name)
-            files = list(entry.iterdir()) if entry.is_dir() else []
+            files = [p for p in entry.iterdir() if p.name != MANAGED_MARKER] if entry.is_dir() else []
             if len(files) == 1 and files[0].is_file():
                 destination = files[0]
             else:
@@ -503,6 +507,10 @@ class Store:
     def publish(self, staged: Path, name: str) -> Path:
         """Atomic rename into place, retried for Windows file-lock holds
         (Defender, indexers). A concurrent winner's entry is kept."""
+        if staged.is_dir():
+            marker = staged / MANAGED_MARKER
+            if not marker.exists():
+                marker.write_text("1\n", encoding="utf-8")
         target = self.entry(name)
         delay = 0.5
         for _ in range(5):

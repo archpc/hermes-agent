@@ -41,7 +41,9 @@ def _read(path: Path, *, strict: bool = False) -> dict:
         return {"schema": SCHEMA, "packages": {}}
     try:
         data = json.loads(text)
-        if isinstance(data, dict) and data.get("schema") == SCHEMA and isinstance(data.get("packages"), dict):
+        if (isinstance(data, dict) and data.get("schema") == SCHEMA
+                and isinstance(data.get("packages"), dict)
+                and all(isinstance(k, str) and isinstance(v, dict) for k, v in data["packages"].items())):
             return data
     except ValueError:
         pass
@@ -167,6 +169,12 @@ class Facts:
 
     def reload(self) -> None:
         self._packages = _read(self.path, strict=True)["packages"]
+
+    def clone(self) -> Facts:
+        copy = Facts.__new__(Facts)
+        copy.path = self.path
+        copy._packages = deepcopy(self._packages)
+        return copy
 
     def get(self, name: str) -> dict | None:
         return self._packages.get(name)
@@ -303,25 +311,25 @@ class Facts:
             fact["resolved_lock"] = str(resolved_lock.resolve())
         self._merge_and_write(name, fact)
 
-    def retain(self, names: set[str]) -> None:
+    def retain(self, names: set[str], *, write: bool = True) -> None:
         """Drop unselected package facts from an exclusively owned staged store."""
-        packages = _read(self.path, strict=True)["packages"]
+        packages = _read(self.path, strict=True)["packages"] if write else deepcopy(self._packages)
         retained = {name: fact for name, fact in packages.items() if name in names}
-        if retained != packages:
+        if write and retained != packages:
             _write(self.path, {"schema": SCHEMA, "packages": retained})
         self._packages = retained
 
-    def forget(self, names) -> None:
+    def forget(self, names, *, write: bool = True) -> None:
         """Drop the facts of packages pm no longer defines, so gc reclaims their entries."""
-        packages = _read(self.path, strict=True)["packages"]
-        self.retain(set(packages) - set(names))
+        packages = _read(self.path, strict=True)["packages"] if write else self._packages
+        self.retain(set(packages) - set(names), write=write)
 
-    def drop_dead_pins(self, live) -> None:
+    def drop_dead_pins(self, live, *, write: bool = True) -> None:
         """Forget tool rows ``live(name, row)`` rejects, so gc reclaims their entries.
 
         A dead selection gives way to the first live pin in its history, and a tool left with
         no live pin loses its fact."""
-        packages = _read(self.path, strict=True)["packages"]
+        packages = _read(self.path, strict=True)["packages"] if write else deepcopy(self._packages)
         changed = False
         for name, fact in list(packages.items()):
             rows = _tool_rows(fact)
@@ -336,7 +344,7 @@ class Facts:
                 packages[name] = {**kept[0], "previous": kept[1:]} if kept[1:] else kept[0]
             else:
                 del packages[name]
-        if changed:
+        if write and changed:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages
 

@@ -481,7 +481,7 @@ def test_gc_keeps_used_removes_orphans(pm_env):
 
     _, runtime, *_ = pm_env
     ensure("faketool", base_env={})
-    orphan = runtime / "orphan-9.9-nowhere"
+    orphan = runtime / f"faketool-0.9-{current_target()}"
     orphan.mkdir()
     # A killed installer's scratch dir; its restore point must survive gc.
     (runtime / ".staging-abandoned" / "tree").mkdir(parents=True)

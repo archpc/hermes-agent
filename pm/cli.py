@@ -575,61 +575,158 @@ def _live_pin(store, lockfile):
     return live
 
 
-def _gc_store(store, facts) -> tuple[int, int]:
+def _known_pm_package_names(lockfile) -> set[str]:
+    from pm.defaults import RETIRED_DEFAULTS
+    from pm.registry import all_packages
+
+    names = set(all_packages())
+    names.update(RETIRED_DEFAULTS.keys())
+    names.update(RETIRED_DEFAULTS.values())
+    if lockfile is not None:
+        names.update(lockfile.names())
+    return names
+
+
+def _gc_deletion_reason(
+    item: Path,
+    *,
+    known_names: set[str],
+    dropped_from_facts: set[str],
+) -> str | None:
+    import re
+    from pm.store import MANAGED_MARKER
+
+    if re.fullmatch(r"fetch-[a-f0-9]{64}", item.name):
+        return "fetch_cache"
+    if (item / MANAGED_MARKER).is_file() or item.name in dropped_from_facts:
+        return "obsolete_package_entry"
+    targets_pat = "|".join(re.escape(t) for t in ALL_TARGETS)
+    if any(re.fullmatch(rf"{re.escape(pkg)}-.+-(?:{targets_pat})", item.name) for pkg in known_names):
+        return "obsolete_package_entry"
+    return None
+
+
+def _gc_store(store, facts, *, dry_run: bool = False) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
-    Removes every store entry nothing references: fetch-<sha> download-cache
-    dirs (the raw archives — needed only at install time, dead weight in a
-    staged payload or a CI cache), orphaned package versions from an older
-    lock, and expired partials. Keeps live package entries (recorded in
-    facts) and partials an in-flight download still owns. Returns
-    (removed, kept).
+    Removes every positively PM-owned store entry nothing references:
+    fetch-<sha> download-cache dirs, orphaned/retired package versions,
+    and expired partials/staging/set-aside dirs. Unknown/foreign directories
+    in store.root are never deleted. Fails closed on missing or malformed
+    facts.json when store.root exists. Returns (removed, kept).
     """
-    from pm.download_state import collect_partials
+    from contextlib import nullcontext
     from pm import paths
+    from pm.defaults import RETIRED_DEFAULTS
+    from pm.download_state import collect_partials
+    from pm.install import _SET_ASIDE_PREFIX
 
     partials_dir = paths.partials_root()
-    if not store.root.is_dir() and not partials_dir.is_dir():
+    store_exists = store.root.is_dir()
+    if not store_exists and not partials_dir.is_dir():
         return (0, 0)
-    removed = 0
-    with store.install_lock():
-        from pm.defaults import RETIRED_DEFAULTS
+    if store_exists and not facts.path.is_file():
+        raise InstallError(
+            "gc",
+            f"missing facts metadata: {facts.path}",
+            "refusing to garbage-collect store without facts.json",
+        )
 
-        facts.forget(RETIRED_DEFAULTS)
-        facts.drop_dead_pins(_live_pin(store, _lockfile()))
-        keep = facts.entries_in_use()
-        collect_partials(partials_dir)
-        removed += _reclaim_set_aside(store)
+    lock_ctx = nullcontext() if (dry_run or not store_exists) else store.install_lock()
+    removed = 0
+    with lock_ctx:
+        if not store_exists:
+            if not dry_run:
+                collect_partials(partials_dir)
+            return (0, 0)
+
+        facts.reload()
+        working_facts = facts.clone() if dry_run else facts
+        formerly_in_facts = working_facts.entries_in_use()
+        lockfile = _lockfile()
+        working_facts.forget(RETIRED_DEFAULTS, write=not dry_run)
+        working_facts.drop_dead_pins(_live_pin(store, lockfile), write=not dry_run)
+        keep = working_facts.entries_in_use()
+        dropped_from_facts = formerly_in_facts - keep
+
+        if not dry_run:
+            collect_partials(partials_dir)
+            removed += _reclaim_set_aside(store)
+
+        known_names = _known_pm_package_names(lockfile)
         for item in sorted(store.root.iterdir()):
             if not item.is_dir():
                 continue
-            # Scratch dirs are created and removed under this same lock, so any
-            # that remain belong to a killed installer. Other dot-dirs stay:
-            # .previous-* is the restore point the next install of that entry
-            # consumes, and it is only safe to drop after that verification.
-            if item.name.startswith(".") and not item.name.startswith(".staging-"):
+            if item.name.startswith(_SET_ASIDE_PREFIX) or item.name.startswith(".set-aside-"):
+                if dry_run:
+                    print(f"would remove {item.name} (reason: set_aside)")
+                    removed += 1
+                elif item.name.startswith(".set-aside-"):
+                    print(f"removing {item.name}")
+                    shutil.rmtree(item, ignore_errors=True)
+                    removed += 1
+                continue
+            if item.name.startswith(".staging-"):
+                if dry_run:
+                    print(f"would remove {item.name} (reason: stale_staging)")
+                else:
+                    print(f"removing {item.name}")
+                    shutil.rmtree(item, ignore_errors=True)
+                removed += 1
+                continue
+            # Other dot-dirs stay: .previous-* is the restore point the next install
+            # consumes, and .displaced-* is an interrupted restore displacement.
+            if item.name.startswith("."):
                 continue
             if item.name in keep:
                 continue
-            print(f"removing {item.name}")
-            shutil.rmtree(item, ignore_errors=True)
+            reason = _gc_deletion_reason(
+                item, known_names=known_names, dropped_from_facts=dropped_from_facts
+            )
+            if reason is None:
+                if dry_run:
+                    print(f"preserving unknown directory {item.name}")
+                continue
+            if dry_run:
+                print(f"would remove {item.name} (reason: {reason})")
+            else:
+                print(f"removing {item.name}")
+                shutil.rmtree(item, ignore_errors=True)
             removed += 1
     return (removed, len(keep))
 
 
 def cmd_gc(args) -> int:
+    from pm import paths
     from pm.paths import writable_store_root
     from pm.lock import Facts
     from pm.store import Store
+
+    dry_run = bool(getattr(args, "dry_run", False))
     store = Store(writable_store_root())
-    facts = _facts() if store.root == _store().root else Facts(store.root / "facts.json")
-    from pm.environments import installs_root
-    from pm.install_states import collect_idle_install_states, collect_orphan_install_states
-    # Orphans first: a deleted checkout's tool pins are released in this same pass.
-    installs = installs_root()
-    orphans = collect_orphan_install_states(installs)
-    idle = collect_idle_install_states(installs)
-    removed, kept = _gc_store(store, facts)
+    facts_path = paths.facts_path() if store.root == _store().root else store.root / "facts.json"
+    try:
+        if store.root.is_dir() and not facts_path.is_file():
+            raise InstallError(
+                "gc",
+                f"missing facts metadata: {facts_path}",
+                "refusing to garbage-collect store without facts.json",
+            )
+        facts = Facts(facts_path, strict=store.root.is_dir())
+        if dry_run:
+            removed, kept = _gc_store(store, facts, dry_run=True)
+            print(f"gc (dry-run): would remove {removed}, kept {kept}")
+            return 0
+        from pm.environments import installs_root
+        from pm.install_states import collect_idle_install_states, collect_orphan_install_states
+        # Orphans first: a deleted checkout's tool pins are released in this same pass.
+        installs = installs_root()
+        orphans = collect_orphan_install_states(installs)
+        idle = collect_idle_install_states(installs)
+        removed, kept = _gc_store(store, facts)
+    except (InstallError, ValueError, OSError) as exc:
+        print(f"✗ gc aborted: {exc}", file=sys.stderr)
+        return 1
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.paths import repo_root
@@ -1084,6 +1181,8 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_environment)
 
     p = sub.add_parser("gc", help="remove store entries nothing references")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report what would be removed or preserved without modifying disk")
     p.set_defaults(func=cmd_gc)
 
     p = sub.add_parser("bundle", help="stage a payload (repo+store+facts+relocatable venv) into --out")
