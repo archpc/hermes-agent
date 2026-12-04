@@ -270,3 +270,55 @@ def test_tools_enable_disable_configured_mcp_toolset_preserves_allowlist(monkeyp
     tcm.tools_disable_enable_command(types.SimpleNamespace(tools_action="enable", platform="cli", names=["mcp-nonexistent"]))
     out = capsys.readouterr().out
     assert "Unknown toolset 'mcp-nonexistent'" in out
+
+
+def test_final_mcp_disable_edge_cases_and_no_mcp_persistence(monkeypatch, tmp_path):
+    from hermes_cli import tools_config as tc
+    from hermes_cli import tools_config_mcp as tcm
+    from tools import toolsets as ts
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    # 1. Implicit-all with exactly one enabled server -> disable writes no_mcp, never restores implicit-all
+    tc.save_config({
+        "platform_toolsets": {"cli": ["terminal", "web"]},
+        "mcp_servers": {"fastmail": {"url": "https://api.fastmail.com/mcp", "enabled": True}},
+    })
+    tcm.tools_disable_enable_command(types.SimpleNamespace(tools_action="disable", platform="cli", names=["mcp-fastmail"]))
+    reloaded = tc.load_config()
+    assert "no_mcp" in reloaded["platform_toolsets"]["cli"]
+    assert "fastmail" not in ts._get_platform_tools(reloaded, "cli")
+
+    # 2. Explicit allowlist with exactly one globally enabled server -> disable writes no_mcp
+    tc.save_config({
+        "platform_toolsets": {"cli": ["mcp-fastmail", "terminal", "web"]},
+        "mcp_servers": {"fastmail": {"url": "https://api.fastmail.com/mcp", "enabled": True}},
+    })
+    tcm.tools_disable_enable_command(types.SimpleNamespace(tools_action="disable", platform="cli", names=["mcp-fastmail"]))
+    reloaded = tc.load_config()
+    assert "no_mcp" in reloaded["platform_toolsets"]["cli"]
+    assert "fastmail" not in ts._get_platform_tools(reloaded, "cli")
+
+    # 3. no_mcp persists across save/reload AND non-MCP toolset enable/disable
+    tcm.tools_disable_enable_command(types.SimpleNamespace(tools_action="disable", platform="cli", names=["terminal"]))
+    reloaded = tc.load_config()
+    assert "no_mcp" in reloaded["platform_toolsets"]["cli"]
+    assert "terminal" not in reloaded["platform_toolsets"]["cli"]
+    assert "fastmail" not in ts._get_platform_tools(reloaded, "cli")
+
+    # 4. Re-enable from no_mcp clears no_mcp and enables only the requested MCP server
+    tc.save_config({
+        "platform_toolsets": {"cli": ["no_mcp", "web"]},
+        "mcp_servers": {
+            "fastmail": {"url": "https://api.fastmail.com/mcp", "enabled": True},
+            "rea": {"command": "echo", "enabled": True},
+        },
+    })
+    tcm.tools_disable_enable_command(types.SimpleNamespace(tools_action="enable", platform="cli", names=["mcp-fastmail"]))
+    reloaded = tc.load_config()
+    assert "no_mcp" not in reloaded["platform_toolsets"]["cli"]
+    assert "mcp-fastmail" in reloaded["platform_toolsets"]["cli"]
+    resolved = ts._get_platform_tools(reloaded, "cli")
+    assert "fastmail" in resolved
+    assert "rea" not in resolved
+

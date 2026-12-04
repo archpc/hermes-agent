@@ -161,7 +161,7 @@ def _apply_toolset_change(config: dict, platform: str, toolset_names: list[str],
 
     enabled = _get_platform_tools(config, platform, include_default_mcp_servers=False)
     updated = enabled - set(toolset_names) if action == "disable" else enabled | set(toolset_names)
-    _save_platform_tools(config, platform, updated)
+    _save_platform_tools(config, platform, updated, preserve_no_mcp=True)
 
 
 def _apply_mcp_toolset_change(config: dict, platform: str, mcp_toolsets: list[str], action: str):

@@ -373,7 +373,7 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
-def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
+def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str], *, preserve_no_mcp: bool = False):
     """Save the selected toolset keys for a platform to config."""
     config.setdefault("platform_toolsets", {})
     # Drop platform-scoped toolsets that don't apply here, so the "Configure all platforms" checklist (or a
@@ -384,7 +384,9 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
     # names): platform defaults (hermes-cli, ...) resolve to ALL tools and would silently override the user's
     # unchecked selections on the next read. Saving from the picker is consent to clear the "no_mcp" sentinel
     # (no checkbox for it; users who once set it by hand could otherwise never re-enable MCP via the UI).
-    drop = _configurable_keys() | plugin_keys | _platform_default_keys() | {"no_mcp"}
+    drop = _configurable_keys() | plugin_keys | _platform_default_keys()
+    if not preserve_no_mcp:
+        drop = drop | {"no_mcp"}
     existing_toolsets = _coerce_platform_toolsets_value(
         cfg_get(config, "platform_toolsets", platform, default=[]), platform
     )
