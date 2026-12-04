@@ -141,6 +141,10 @@ def test_the_compaction_hand_off_carries_a_real_miss_to_the_child_session():
     assert _respond(agent) is None
     agent._executing_tools = True
     _fire(warmer)
+    # WS4: miss #1 retains its real write cost (> miss_cost) in tool_spent_usd and observed_warm_usd
+    # in the turn's budget, so advance to the next user turn before sending the second keep-alive.
+    agent._user_turn_count += 1
+    assert _respond(agent) is None
     _fire(warmer)  # two real misses in a row
     assert pcl.prompt_cache_warming_disabled(agent)
     agent.session_id = "child"  # the compaction moved the chat

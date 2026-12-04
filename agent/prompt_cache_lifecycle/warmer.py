@@ -55,6 +55,23 @@ _PARTIAL_READ_SHARE = 0.5
 WARM_REQUEST_TIMEOUT_S = 60.0
 
 
+def _idle_warming_enabled(agent: Any) -> bool:
+    """Post-``end_turn()`` idle keep-alives default to True (upstream behavior),
+    overridable via ``agent._idle_warming_enabled`` or ``prompt_caching.idle_warming: false``."""
+    explicit = getattr(agent, "_idle_warming_enabled", None)
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        section = load_config_readonly().get("prompt_caching")
+        if isinstance(section, dict) and "idle_warming" in section:
+            return bool(section["idle_warming"])
+    except Exception:
+        pass
+    return True
+
+
 def cache_warming_delay_s(ttl_s: float) -> Optional[float]:
     """Refresh at 5/6 of the TTL (5m -> 250 s, 30m -> 25 min, 1h -> 50 min) while keeping at least ten
     seconds of margin; ``None`` when the TTL is too short to leave any margin. The same moment decides
@@ -282,7 +299,7 @@ class PromptCacheWarmer:
             cached_tokens=cached_tokens, uncached_tokens=uncached_tokens, ttl_s=window[1],
             deadline_at=window[0], is_current=self._currency(), api_mode=agent.api_mode,
             witness=context_witness(agent), billing=self._billing_snapshot(),
-            idle_ok=human_paced(agent), budget=budget,
+            idle_ok=human_paced(agent) and _idle_warming_enabled(agent), budget=budget,
             upstream=response_upstream(response),
             stable_prefix_tokens=_stable_prefix_tokens(api_kwargs, agent.api_mode),
         )
@@ -710,14 +727,13 @@ class PromptCacheWarmer:
         return real >= REAL_MISSES_TO_STOP or anyk >= ANY_MISSES_TO_STOP
 
     def _uncharge_miss(self, run: _Run) -> None:
-        """A miss that does not end warming re-wrote the prefix: that rewrite is what the keep-alives were
-        bounded by, not one of them, so it leaves the money limit and the next reservation as they were."""
+        """Retain actual billed miss expenditure in ``budget.spent_usd`` and ``run.tool_spent_usd``.
+
+        Previously subtracted the miss cost back out, hiding real billed expenditure and
+        allowing repeated misses to exceed ``miss_cost``. Clears ``last_billed_usd`` and resets
+        ``last_warm_usd`` so the next reservation is not inflated by the miss."""
         with self._lock:
-            amount, run.last_billed_usd = run.last_billed_usd or 0.0, None
-            if run.inflight_tool:
-                run.tool_spent_usd -= amount
-            else:
-                run.budget.spent_usd -= amount
+            run.last_billed_usd = None
             run.budget.last_warm_usd = 0.0
 
     def _disable_warming(self, run: _Run) -> None:

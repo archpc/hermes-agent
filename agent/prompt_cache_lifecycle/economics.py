@@ -62,11 +62,18 @@ def evaluate_economics(
     miss_full = cached_tokens * (write if write > 0 else inp)
     warm_cost = max(hit_cost + tail_cost + output_tokens * out + fee, observed_warm_usd)
     miss_cost = max(0.0, miss_full - hit_cost)
-    economics_available = cached_tokens > 0 and (hit_cost > 0 or miss_full > 0)
+    read_discounted = inp > 0 and read < inp
+    economics_available = (
+        cached_tokens >= MIN_CACHEABLE_PREFIX_TOKENS
+        and (hit_cost > 0 or miss_full > 0)
+    )
     expected = miss_cost - warm_cost
     within_miss = spent_usd + warm_cost <= miss_cost
-    economics_available = economics_available and cached_tokens >= MIN_CACHEABLE_PREFIX_TOKENS
-    action = "warm" if economics_available and within_miss and expected > 0 else "stop"
+    action = (
+        "warm"
+        if economics_available and read_discounted and within_miss and expected > 0
+        else "stop"
+    )
     return CacheWarmingDecision(
         warm_cost=warm_cost, miss_cost=miss_cost, expected_savings=expected,
         economics_available=economics_available, action=action, within_miss=within_miss,

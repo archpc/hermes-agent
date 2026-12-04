@@ -158,26 +158,32 @@ def test_ruling_2_two_real_misses_in_a_row_end_warming_for_the_rest_of_the_sessi
     warmer = pcl.get_prompt_cache_warmer(agent)
     assert _respond(agent) is None
     pcl.end_turn_prompt_cache_warming(agent)
-    _fire(warmer)  # the first real miss is retried
+    _fire(warmer)  # miss #1 retains its real write cost (> miss_cost), so the next check ends turn 1's budget
     assert len(client.calls) == 1 and warmer._run is not None
     _fire(warmer)
-    assert len(client.calls) == 2 and warmer._run is None
+    assert len(client.calls) == 1 and warmer._run is None
     assert pcl.get_prompt_cache_warmer(agent).edge_decision(now=warmer._spent.due_at).compact == "due"  # the fallthrough still runs
 
-    agent._user_turn_count = 2  # the person sends another message, then goes idle again
+    agent._user_turn_count = 2  # turn 2: second real miss in a row disables warming for the session
+    assert _respond(agent) is None
+    pcl.end_turn_prompt_cache_warming(agent)
+    _fire(warmer)
+    assert len(client.calls) == 2 and warmer._run is None
+    agent._user_turn_count = 3
     _respond(agent)
     pcl.end_turn_prompt_cache_warming(agent)
     assert warmer._run is None, "a new user message re-armed warming after a miss"
     agent.context_compressor.compression_count = 1  # a compaction keeps the session, and its miss
-    agent._user_turn_count = 3
+    agent._user_turn_count = 4
     _respond(agent)
     assert warmer._run is None and len(client.calls) == 2
     assert warmer.status["reason"] == "prompt cache warming disabled for session: keep-alive missed"
     assert pcl.prompt_cache_warming_disabled(agent)
+    # A dead warm route never skips steps 2/3 (its clock may still be fresh, or its budget unspent).
     assert pcl.get_prompt_cache_warmer(agent).edge_decision(now=warmer._spent.due_at).compact != "budget_not_spent"  # steps 2/3 still decide
 
     agent.model = "claude-sonnet-4-6"  # /model: a different cache, warmed afresh
-    agent._user_turn_count = 4
+    agent._user_turn_count = 5
     assert _respond(agent, {**_REQUEST, "model": "claude-sonnet-4-6"}) is None
     assert not pcl.prompt_cache_warming_disabled(agent)
 

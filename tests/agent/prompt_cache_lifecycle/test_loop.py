@@ -183,7 +183,14 @@ def test_a_keep_alive_that_misses_twice_in_a_row_ends_warming():
     agent = _chat(client=_Client(read=0, write=119_950))
     warmer = pcl.get_prompt_cache_warmer(agent)
     assert _respond(agent, _request(), _WRITE_1H) is None
-    _fire(warmer)  # one real miss is retried
+    _fire(warmer)  # miss #1 retains its real write cost (> miss_cost), exhausting this turn's budget
+    _fire(warmer)
+    assert warmer._run is None
+    assert warmer.status["reason"] == "refreshes would cost more than the cache write they prevent"
+    assert len(agent._anthropic_client.calls) == 1
+    # A second user turn hits miss #2 in a row, disabling warming for the session
+    agent._user_turn_count = 2
+    assert _respond(agent, _request(), _WRITE_1H) is None
     _fire(warmer)
     assert warmer._run is None and warmer.status["reason"].startswith("cache refresh missed")
     assert len(agent._anthropic_client.calls) == 2
