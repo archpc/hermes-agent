@@ -254,11 +254,23 @@ def _merge_file_config(defaults: dict[str, Any], file_config: dict[str, Any]) ->
         defaults["agent"]["max_turns"] = file_config["max_turns"]
 
 
+_CLI_CONFIG_SIG: tuple[int, int, int] | None = None
+
+
+def _cli_config_file_sig(config_path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(config_path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
 def load_cli_config() -> dict[str, Any]:
     """~/.hermes/config.yaml over built-in defaults; env vars win.
 
     ``HERMES_IGNORE_USER_CONFIG=1`` skips the user config entirely (``.env`` still loads).
     """
+    global _CLI_CONFIG_SIG
     from cli import _cli_config_defaults, _hermes_home, _merge_file_config, _mirror_config_to_env
     from hermes_cli.config_backend import config_exists, read_config_doc
     config_path = _hermes_home / 'config.yaml'
@@ -267,6 +279,7 @@ def load_cli_config() -> dict[str, Any]:
 
     # Only a file's terminal section may overwrite terminal env vars already set by .env.
     _file_has_terminal_config = False
+    _parse_ok = True
 
     if os.environ.get("HERMES_IGNORE_USER_CONFIG") != "1" and config_exists(config_path):
         try:
@@ -277,7 +290,11 @@ def load_cli_config() -> dict[str, Any]:
             _file_has_terminal_config = "terminal" in file_config
             _merge_file_config(defaults, file_config)
         except Exception as e:
+            _parse_ok = False
             logger.warning("Failed to load %s: %s", config_path, e)
+
+    if _parse_ok:
+        _CLI_CONFIG_SIG = _cli_config_file_sig(config_path)
 
     # Expand ${ENV_VAR} references before bridging to env vars.
     from hermes_cli.config import _expand_env_vars
@@ -292,6 +309,28 @@ def load_cli_config() -> dict[str, Any]:
     _mirror_config_to_env(defaults, _file_has_terminal_config)
 
     return defaults
+
+
+def refresh_cli_config_if_changed() -> bool:
+    """Reload ``cli.CLI_CONFIG`` in place when ``config.yaml`` changed on disk.
+
+    Gated on the file's stat signature so unchanged sessions (and unit tests that
+    monkeypatch ``cli.CLI_CONFIG`` without touching disk) are untouched.
+    """
+    if os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
+        return False
+    cli_mod = _cli()
+    config_path = cli_mod._hermes_home / "config.yaml"
+    sig = _cli_config_file_sig(config_path)
+    if sig is None or sig == _CLI_CONFIG_SIG:
+        return False
+    prev_sig = _CLI_CONFIG_SIG
+    fresh = load_cli_config()
+    if _CLI_CONFIG_SIG == prev_sig:
+        return False  # parse failed; keep existing CLI_CONFIG
+    cli_mod.CLI_CONFIG.clear()
+    cli_mod.CLI_CONFIG.update(fresh)
+    return True
 
 
 def _init_logging_and_display_from_config() -> None:

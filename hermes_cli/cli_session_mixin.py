@@ -71,7 +71,8 @@ def _reset_model_to_config_default(cli, silent: bool) -> None:
     else:
         _raw_default, _config_provider = (_model_config or ""), ""
     _config_model, _ = _split_model_config_default(_raw_default)
-    if not _config_model or _config_model == getattr(cli, "model", None):
+    _provider_changed = bool(_config_provider) and _config_provider != (getattr(cli, "provider", None) or "")
+    if not _config_model or (_config_model == getattr(cli, "model", None) and not _provider_changed):
         return
     try:
         from hermes_cli.model_switch import switch_model as _switch_model
@@ -606,6 +607,8 @@ class CLISessionMixin:
         # Re-derive model/provider and service tier from config.yaml so a session-only switch never leaks
         # into the next session (#48055, #23131).
         self._pending_one_turn_model_restore = None
+        from hermes_cli.cli_config_load import refresh_cli_config_if_changed
+        refresh_cli_config_if_changed()
         self.service_tier = _parse_service_tier_config(CLI_CONFIG["agent"].get("service_tier", ""))
         _reset_model_to_config_default(self, silent)
         # After the model reset: the effort belongs to the model the fresh session lands on (a /reasoning
