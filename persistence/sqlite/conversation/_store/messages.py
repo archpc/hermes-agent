@@ -555,27 +555,36 @@ def get_message_role(holder: StoreHolder, session_id: str, row_id: int) -> Optio
 
 def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, messages: list[dict[str, Any]]) -> None:
     """Adopt the durable parent row's timestamp onto carried handoff rows so the re-inserted child row keeps
-    the original's display identity (see _display_dedupe_key). Idempotent; never overwrites a timestamp the
-    dict already carries; rows with no match keep their caller-supplied/now_ts value.
+    the original's display identity (see _display_dedupe_key) and historical chronology. Idempotent; never
+    overwrites a timestamp the dict already carries; rows with no match keep their caller-supplied/now_ts value.
 
-    Content identity = _display_dedupe_key's content key minus the timestamp (role, encoded content,
-    tool_call_id, encoded tool_calls, tool_name). Donors are the parent's ACTIVE rows, consumed first-match-wins in id
-    order so two identical-content turns cannot both grab the same parent row. Best-effort: on any error
-    the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
+    Matching order: exact ``message_uid`` first (survives content pruning, demotion, and summary merge),
+    then content identity (role, encoded content, tool_call_id, encoded tool_calls, tool_name). Donors are
+    the parent's ACTIVE rows, consumed first-match-wins in id order so two identical-content turns cannot
+    both grab the same parent row. Must run BEFORE archiving the active generation in place. Best-effort:
+    on any error the insert falls back to publish-time stamps and never breaks publish.
     """
     try:
         candidates = [i for i, msg in enumerate(messages)
             if isinstance(msg, dict) and coerce_epoch(msg.get("timestamp"), field="message timestamp") is None]
         if not candidates:
             return
+        uid_donors: dict[str, Any] = {}
         donors: dict[tuple[Any, ...], list[Any]] = {}
         for row in conn.execute(
-                "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
+                "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, message_uid FROM messages "
                 "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
+            uid = row["message_uid"]
+            if isinstance(uid, str) and uid and uid not in uid_donors:
+                uid_donors[uid] = row["timestamp"]
             donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
                 row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
             msg = messages[i]
+            uid = msg.get(MESSAGE_UID)
+            if isinstance(uid, str) and uid and uid in uid_donors:
+                msg["timestamp"] = uid_donors.pop(uid)
+                continue
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
             key = (msg.get("role", "unknown"), _encode_content(msg.get("content")),
                 msg.get("tool_call_id"), json.dumps(tool_calls) if tool_calls else None,
@@ -817,6 +826,9 @@ def _archive_named_rows(
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
+    # Carry parent timestamps BEFORE archiving active rows: donors are active-only, so running after
+    # UPDATE active=0 was a no-op that rewrote carried assistant/tool timestamps to compaction time.
+    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute(
@@ -824,10 +836,6 @@ def _archive_named_rows(
             f"WHERE session_id = ? AND id IN ({placeholders})",
             [session_id, *rewind_ids])
     conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
-    # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
-    # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
@@ -959,6 +967,9 @@ def _archive_and_compact_on_conn(
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
+    # Carry parent timestamps BEFORE archiving active rows: donors are active-only, so running after
+    # UPDATE active=0 was a no-op that rewrote carried assistant/tool timestamps to compaction time.
+    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute("UPDATE messages SET active = 0, compacted = 0 "
@@ -966,10 +977,6 @@ def _archive_and_compact_on_conn(
         conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
-    # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
-    # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
     inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)

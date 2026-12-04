@@ -991,7 +991,7 @@ class MessageRepository(Protocol):
         """Deactivate the ``user_ordinal``-th user-originated turn of the active transcript and every later active row (negative ordinals count from the newest), keeping a composite carrier's handoff scaffold as the new head. Runs the ``plan_user_turn_rewind`` checks, then one write that pins the planned active ids and target content (``RewindRefused`` on a change) under the transcript write guards."""
         ...
 
-    def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str, boundary_row_id: Optional[MessageId] = None) -> bool:
+    def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str, boundary_row_id: Optional[MessageId] = None, compaction_rollback: Optional[Mapping[str, Any]] = None) -> bool:
         """Take a safety-refused turn out of the model context while its user row stays in the display projection. The target is ``boundary_row_id`` when it is an active ``user`` row of the session, else the newest user-originated turn (``False`` when there is none). In one write, under the transcript write guards of ``rewind_user_turn`` and pinned to the active ids read before it (``RewindRefused`` on a change), the target and every later active row are rewound (a composite carrier's handoff scaffold becomes the new head, ``rewind_count`` and the counters move as a rewind's), and the target row is shown again as compacted history with display kind ``CONTENT_REFUSED_DISPLAY_KIND`` and ``{"notice": notice}`` under ``CONTENT_REFUSED_METADATA_KEY`` in its display metadata. Returns True when a turn was retained."""
         ...
 

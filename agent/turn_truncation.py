@@ -807,6 +807,9 @@ def handle_content_policy_refusal(
     _refusal_response = "⚠️ " + content_policy_copy(
         label=provider_label_for(agent.provider),
         summary=_refusal_text or "the model returned no explanation",
+        model=getattr(agent, "model", None),
+        provider=getattr(agent, "provider", None),
+        has_provider_reason=bool(_refusal_text),
     )
     agent._cleanup_task_resources(effective_task_id)
     # Do not persist the refused turn. A safety refusal is deterministic for the unchanged
@@ -835,10 +838,33 @@ def handle_content_policy_refusal(
     # even after the owner cleans the durable transcript (#149708 review). Build it from the real
     # turn boundary, and carry the refused run's durable boundary row so the owner drops the exact turn.
     from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
-    clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
-    _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx)
+    _pending_rb = getattr(agent, "_unvalidated_compaction_rollback", None)
+    agent._unvalidated_compaction_rollback = None
+    _compaction_rollback = None
+    if isinstance(_pending_rb, dict) and _pending_rb.get("session_id") == getattr(agent, "session_id", None):
+        _compaction_rollback = {
+            "pre_active_ids": list(_pending_rb.get("pre_active_ids") or ()),
+            "compacted_row_ids": list(_pending_rb.get("compacted_row_ids") or ()),
+            "pre_system_prompt": _pending_rb.get("pre_system_prompt"),
+        }
+        _pre_msgs = _pending_rb.get("pre_messages")
+        if isinstance(_pre_msgs, list) and _pre_msgs:
+            _pre_user_idx = next(
+                (i for i in range(len(_pre_msgs) - 1, -1, -1)
+                 if isinstance(_pre_msgs[i], dict) and _pre_msgs[i].get("role") == "user"),
+                None,
+            )
+            clean_history = history_before_current_turn(_pre_msgs, _pre_user_idx, conversation_history)
+            _boundary_row_id = refused_turn_boundary_row_id(_pre_msgs, _pre_user_idx)
+        else:
+            clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
+            _boundary_row_id = None
+    else:
+        clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
+        _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx)
     return RefusalVerdict("return", _content_policy_blocked_result(
         clean_history, api_call_count, final_response=_refusal_response,
         error_detail=_refusal_text or "model declined (content_filter)",
         boundary_row_id=_boundary_row_id,
+        compaction_rollback=_compaction_rollback,
     ), active_system_prompt)

@@ -35,13 +35,16 @@ RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partia
                  'estimated_cost_usd', 'cost_status', 'cost_source', 'service_tier', 'failure_reason',
                  'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens',
                  'failure_retryable', 'failure_resets_at', 'billing_block', 'free_tier', 'usage_window_message',
-                 'refused_turn_boundary_row_id')
+                 'refused_turn_boundary_row_id', 'compaction_rollback')
 # The structured fields and their allowed keys: ``billing_block`` (``agent/billing_links.BillingBlock``
 # plus ``unverified``) and ``free_tier`` (``agent/turn_recovery._stamp_free_tier``). With
 # ``failure_reason``, ``failure_retryable`` and ``failure_resets_at`` they are what
 # ``agent.error_surface.build_error_surface_from_result`` reads for the owner's error card.
 BILLING_FIELDS = ('provider', 'provider_label', 'model', 'billing_url', 'is_nous', 'message', 'unverified')
 STRUCTURED_FIELDS = {'billing_block': BILLING_FIELDS, 'free_tier': ('kind', 'message')}
+_COMPACTION_ROLLBACK_FIELDS = frozenset({'pre_active_ids', 'compacted_row_ids', 'pre_system_prompt'})
+_MAX_ROLLBACK_IDS = 50000
+_MAX_ROLLBACK_PROMPT_CHARS = 512 * 1024
 
 
 def _scalar(value):
@@ -52,14 +55,33 @@ def _structured(key, value):
     return isinstance(value, dict) and not set(value) - set(STRUCTURED_FIELDS[key]) and all(map(_scalar, value.values()))
 
 
+def _valid_compaction_rollback(value):
+    if not isinstance(value, dict) or set(value) - _COMPACTION_ROLLBACK_FIELDS:
+        return False
+    for id_key in ('pre_active_ids', 'compacted_row_ids'):
+        ids = value.get(id_key)
+        if not isinstance(ids, list) or len(ids) > _MAX_ROLLBACK_IDS or any(type(i) is not int or i <= 0 for i in ids):
+            return False
+    prompt = value.get('pre_system_prompt')
+    return prompt is None or (isinstance(prompt, str) and len(prompt) <= _MAX_ROLLBACK_PROMPT_CHARS)
+
+
 def result_frame(result):
     """Worker side: the receipt fields of ``run_conversation``'s result, scalars only, text bounded."""
     frame = {k: (v[:4096] if isinstance(v, str) and k != 'final_response' else v) for k, v in result.items()
-             if k in RESULT_FIELDS and k not in STRUCTURED_FIELDS and (v is None or type(v) in (bool, int, float, str))}
+             if k in RESULT_FIELDS and k not in STRUCTURED_FIELDS and k != 'compaction_rollback'
+             and (v is None or type(v) in (bool, int, float, str))}
     for key, fields in STRUCTURED_FIELDS.items():
         if isinstance(block := result.get(key), dict):
             frame[key] = {k: v[:4096] if isinstance(v, str) else v for k, v in block.items()
                           if k in fields and (v is None or type(v) in (bool, int, float, str))}
+    if isinstance(rb := result.get('compaction_rollback'), dict):
+        rb_frame = {
+            'pre_active_ids': [i for i in (rb.get('pre_active_ids') or ()) if type(i) is int and i > 0][:_MAX_ROLLBACK_IDS],
+            'compacted_row_ids': [i for i in (rb.get('compacted_row_ids') or ()) if type(i) is int and i > 0][:_MAX_ROLLBACK_IDS],
+            'pre_system_prompt': rb.get('pre_system_prompt') if isinstance(rb.get('pre_system_prompt'), str) and len(rb.get('pre_system_prompt')) <= _MAX_ROLLBACK_PROMPT_CHARS else None,
+        }
+        frame['compaction_rollback'] = rb_frame
     return frame
 
 
@@ -68,13 +90,14 @@ def accept_result(result):
     (gateway projection: prompt/completion tokens as input/output), or ValueError."""
     if (not isinstance(result, dict) or set(result) - set(RESULT_FIELDS) or not isinstance(result.get('final_response'), str)
             or any(result.get(key) is not None and not _structured(key, result[key]) for key in STRUCTURED_FIELDS)
+            or (result.get('compaction_rollback') is not None and not _valid_compaction_rollback(result['compaction_rollback']))
             or any(not _scalar(value) for key, value in result.items()
-                   if key != 'final_response' and key not in STRUCTURED_FIELDS)):
+                   if key != 'final_response' and key != 'compaction_rollback' and key not in STRUCTURED_FIELDS)):
         raise ValueError('invalid_worker_result')
     accepted = dict(result)
-    for key in STRUCTURED_FIELDS:
+    for key in (*STRUCTURED_FIELDS, 'compaction_rollback'):
         if accepted.get(key) is None:
-            # A failure other than a billing wall or a free-tier refusal carries no block.
+            # A failure other than a billing wall, free-tier refusal, or post-compaction refusal carries no block.
             accepted.pop(key, None)
     turn_in, turn_out = accepted.pop('_turn_input_tokens', None), accepted.pop('_turn_output_tokens', None)
     if any(value is not None and (type(value) is not int or value < 0) for value in (turn_in, turn_out)):

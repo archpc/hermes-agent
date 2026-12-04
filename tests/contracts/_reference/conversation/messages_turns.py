@@ -131,7 +131,7 @@ class MessageTurnsMixin(MessageBase):
         transcript.recount()
         return len(rewound), scaffold, target
 
-    def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str, boundary_row_id: Optional[MessageId] = None) -> bool:
+    def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str, boundary_row_id: Optional[MessageId] = None, compaction_rollback: Optional[Mapping[str, Any]] = None) -> bool:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         boundary = transcript.find(int(boundary_row_id)) if transcript is not None and isinstance(boundary_row_id, int) and boundary_row_id > 0 else None

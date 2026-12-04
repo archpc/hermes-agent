@@ -427,6 +427,7 @@ class SubagentSteerResult(Result):
     status: SteerStatus
     subagent_id: str
     text: str
+    reason: str | None = None
 
 
 method("subagent.steer", params=SubagentSteerParams, result=SubagentSteerResult,

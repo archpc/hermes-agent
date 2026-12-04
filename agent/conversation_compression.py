@@ -3580,6 +3580,15 @@ def _commit_compaction(
                     persisted = rejoin_compressed_head_and_tail(compressed, verbatim_tail)
                     tail_count += len(verbatim_tail)
                 from agent.conversation_compression_archive import commit_compaction, coverage_for_commit
+                _pre_active_ids: list[int] = []
+                try:
+                    if store is not None:
+                        _pre_active_ids = [int(i) for i in store.messages.active_message_ids(agent.session_id)]
+                    elif agent._session_db is not None and callable(getattr(agent._session_db, "get_active_message_ids", None)):
+                        _pre_active_ids = [int(i) for i in agent._session_db.get_active_message_ids(agent.session_id)]
+                except Exception:
+                    _pre_active_ids = []
+                _pre_system_prompt = getattr(agent, "_cached_system_prompt", None)
                 covered_ids, unresolved_held = coverage_for_commit(
                     agent._session_db, agent.session_id,
                     original_messages,
@@ -3593,6 +3602,18 @@ def _commit_compaction(
                 )
                 compressed = persisted
                 split_status = "in_place_committed"
+                _compacted_row_ids = [
+                    int(m["_row_id"]) for m in persisted
+                    if isinstance(m, dict) and isinstance(m.get("_row_id"), int) and m["_row_id"] > 0
+                ]
+                if _pre_active_ids and _compacted_row_ids:
+                    agent._unvalidated_compaction_rollback = {
+                        "session_id": agent.session_id,
+                        "pre_active_ids": _pre_active_ids,
+                        "compacted_row_ids": _compacted_row_ids,
+                        "pre_system_prompt": _pre_system_prompt,
+                        "pre_messages": copy.deepcopy(messages_before_compression) if messages_before_compression is not None else None,
+                    }
                 # compress() returned marker-swept copies; stamp them as persisted or the next
                 # flush re-INSERTs the whole compacted transcript, doubling the live set. Reset
                 # the flush identity set so next turn diffs against the COMPACTED transcript.

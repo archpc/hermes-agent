@@ -929,4 +929,5 @@ def finalize_turn(
 
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False
+    agent._unvalidated_compaction_rollback = None
     return result

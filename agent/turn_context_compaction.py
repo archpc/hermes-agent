@@ -286,6 +286,7 @@ def _preflight_compression(
     from agent import turn_context as _tc
 
     agent._turn_received_provider_response = False
+    agent._unvalidated_compaction_rollback = None
     agent._turn_preflight_display_snapshot = None
     if not agent.compression_enabled:
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)

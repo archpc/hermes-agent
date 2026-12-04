@@ -67,6 +67,9 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         if not sid:
             return
         retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        owner_store_key = _store_key_for_agent(record.get("agent")) or record.get("owner_store_key")
+        if isinstance(owner_store_key, str) and owner_store_key:
+            retained["owner_store_key"] = owner_store_key
         owners = set()
         prev = _recent_subagents.get(sid)
         if prev is not None:
@@ -252,13 +255,50 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
     except Exception:
         return sid
 
+def _store_key_for_agent(agent: Any) -> Optional[str]:
+    """Profile store key for *agent* (Persistence scope or SessionDB path), or None."""
+    if agent is None:
+        return None
+    store = getattr(agent, "persistence", None)
+    if store is None:
+        store = getattr(agent, "_session_db", None)
+    if store is None:
+        return None
+    scope = getattr(store, "scope", None)
+    home_key = getattr(scope, "hermes_home_key", None)
+    if isinstance(home_key, str) and home_key:
+        return home_key
+    db_path = getattr(store, "db_path", None)
+    if db_path is None:
+        return None
+    from pathlib import Path
+    from hermes_constants import hermes_home_key
+    return hermes_home_key(Path(db_path).parent)
+
+
+def _same_profile_store(child_agent: Any, parent_agent: Any, record: Optional[dict[str, Any]] = None) -> bool:
+    """True when *child_agent* and *parent_agent* belong to the same profile store. Denies
+    cross-profile matches whenever both sides carry store metadata (or the record carries
+    an explicit ``owner_store_key``)."""
+    parent_key = _store_key_for_agent(parent_agent)
+    child_key = _store_key_for_agent(child_agent)
+    if child_key is None and isinstance(record, dict):
+        rk = record.get("owner_store_key")
+        if isinstance(rk, str) and rk:
+            child_key = rk
+    if parent_key is None or child_key is None:
+        return True
+    return parent_key == child_key
+
+
 def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """True when *parent_agent*'s conversation owns this live-child record.
 
     Tier 1: identity — the ``_delegate_parent_ref`` weakref chain reaches
     *parent_agent* (fast path while the parent AIAgent survives the run). Tier 2:
     durable lineage — the record's immediate or retained ancestor owner matches the caller's
-    ``session_id`` after resolving compression-rotation lineage on both sides.
+    ``session_id`` after resolving compression-rotation lineage on both sides AND both belong
+    to the same profile store.
     Tier 2 exists because the identity chain is BRITTLE across parent rebuilds:
     the CLI sets ``self.agent = None`` mid-session (route change, credential
     refresh, /model, MoA one-shots) and builds a NEW AIAgent while the child keeps
@@ -267,6 +307,8 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
+    if not _same_profile_store(record.get("agent"), parent_agent, record):
+        return False
     owners = set(record.get("ancestor_owner_session_ids") or ())
     owners.add(str(record.get("owner_agent_session_id") or ""))
     owners.discard("")

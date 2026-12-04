@@ -675,14 +675,17 @@ class SessionTranscriptMixin:
 
     def retain_refused_turn_for_display(
         self, session_id: str, *, notice: str, boundary_row_id: Optional[int] = None,
+        compaction_rollback: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
         """Take the newest (safety-refused) user turn out of the MODEL context — exactly as
         :meth:`rewind_session` does — while KEEPING the user's message visible in the chat as a
         greyed refused notice (``messages.retain_refused_turn_for_display``). The owner (gateway /
         Bot Chat) calls this after the turn lease releases. ``boundary_row_id`` is the refused run's
         original durable boundary (captured by the refusal handler); without it the target is guessed
-        from the newest user turn. Returns ``{\"retained\": True}`` on success, or ``None`` (no DB / no
-        rewindable turn / persistence failure); best-effort, so a refusal never crashes turn teardown.
+        from the newest user turn. ``compaction_rollback``, when present, rolls back an unvalidated
+        in-place compaction committed during the same refused turn atomically. Returns ``{\"retained\": True}``
+        on success, or ``None`` (no DB / no rewindable turn / persistence failure); best-effort, so a refusal
+        never crashes turn teardown.
         """
         store = self._persistence_for_session_id(session_id)
         if not store:
@@ -690,7 +693,8 @@ class SessionTranscriptMixin:
         with self._get_transcript_drain_lock():
             try:
                 retained = store.messages.retain_refused_turn_for_display(
-                    session_id, notice=notice, boundary_row_id=boundary_row_id)
+                    session_id, notice=notice, boundary_row_id=boundary_row_id,
+                    compaction_rollback=compaction_rollback)
             except Exception as e:  # health: allow BLE001 -- best-effort; a refusal must never crash teardown
                 logger.debug("retain_refused_turn_for_display: failed: %s", e)
                 return None

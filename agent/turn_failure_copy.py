@@ -602,7 +602,25 @@ def nonretryable_copy(
     return f"{body}\n\nProvider said: {summary}"
 
 
-def content_policy_copy(*, label: str, summary: str) -> str:
+_MULTI_MODEL_PORTAL_PROVIDERS = frozenset({
+    "nous", "openrouter", "ai-gateway", "vercel", "portkey", "litellm", "requesty",
+})
+
+
+def content_policy_copy(
+    *, label: str, summary: str, model: Optional[str] = None, provider: Optional[str] = None,
+    has_provider_reason: bool = False,
+) -> str:
+    """User-facing copy for a safety-filter refusal. For multi-model routing portals (e.g. Nous,
+    OpenRouter) when the wire response carries no native refusal details, avoid attributing an
+    upstream model/classifier block solely to the portal's own filter."""
+    prov = str(provider or "").strip().lower()
+    mdl = str(model or "").strip()
+    if mdl and prov in _MULTI_MODEL_PORTAL_PROVIDERS and not has_provider_reason:
+        return (
+            f"The safety filter for {mdl} (via {label}) refused this request, so the model didn't answer. "
+            f"{CONTENT_POLICY_NEXT_STEPS}\n\nProvider said: {summary}"
+        )
     return (
         f"{label}'s safety filter refused this request, so the model didn't answer. "
         f"{CONTENT_POLICY_NEXT_STEPS}\n\nProvider said: {summary}"

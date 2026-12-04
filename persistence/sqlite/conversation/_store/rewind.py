@@ -57,15 +57,134 @@ def _comparison_content(message: dict[str, Any]) -> Any:
     return _loaded_view_content(message.get("role"), _durable_content(message.get("content")))
 
 
+def _apply_compaction_rollback_in_txn(
+    holder: StoreHolder, conn, session_id: str, compaction_rollback: dict[str, Any],
+) -> bool:
+    """Atomically roll back an unvalidated in-place compaction inside the caller's write transaction.
+
+    Deactivates the exact rows inserted by the failed compaction (``active=0, compacted=0``),
+    restores the exact pre-compaction active rows (``active=1, compacted=0``), and restores
+    ``pre_system_prompt`` if captured. Fail-closed: if the compacted rows are no longer active
+    (another rewrite landed since), returns False without mutating anything."""
+    from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards
+    from persistence.sqlite.conversation._store.messages_sql import _ACTIVE_IDS_SQL
+    from persistence.sqlite.conversation._store.sql_common import _placeholders
+    from persistence.sqlite.conversation._store.sessions import _delete_unreferenced_system_prompts
+
+    pre_ids = [int(i) for i in (compaction_rollback.get("pre_active_ids") or ()) if isinstance(i, int) and i > 0]
+    post_ids = [int(i) for i in (compaction_rollback.get("compacted_row_ids") or ()) if isinstance(i, int) and i > 0]
+    if not pre_ids or not post_ids:
+        return False
+    _check_transcript_write_guards(
+        holder, conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True,
+    )
+    current_active = {int(r[0]) for r in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()}
+    if not set(post_ids).issubset(current_active):
+        return False
+    # Delete the unvalidated compaction rows outright rather than leaving them as rewound
+    # (active=0, compacted=0): a rewound clone sharing display_identity with a restored row
+    # would shadow the restored row in the display projection and pollute FTS.
+    conn.execute(
+        f"DELETE FROM messages WHERE session_id = ? AND id IN ({_placeholders(post_ids)})",
+        [session_id, *post_ids],
+    )
+    conn.execute(
+        f"UPDATE messages SET active = 1, compacted = 0 WHERE session_id = ? AND id IN ({_placeholders(pre_ids)})",
+        [session_id, *pre_ids],
+    )
+    pre_prompt = compaction_rollback.get("pre_system_prompt")
+    if isinstance(pre_prompt, str) and pre_prompt:
+        conn.execute(
+            "UPDATE sessions SET system_prompt_hash = ?, system_prompt = NULL WHERE id = ?",
+            (holder._store_system_prompt(conn, pre_prompt), session_id),
+        )
+        _delete_unreferenced_system_prompts(conn)
+    return True
+
+
+def _plan_refused_retention_on_conn(conn, session_id: str, boundary_row_id: Optional[int]):
+    """Plan ``(target_row_id, preserve_handoff, expected_active_ids)`` inside an active write txn."""
+    from session_rules.turns import split_user_originated_turn, user_originated_turn_view
+    from persistence.sqlite.conversation._store.messages_sql import _ACTIVE_IDS_SQL
+
+    active_ids = [int(r[0]) for r in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
+    if not active_ids:
+        return None
+    if isinstance(boundary_row_id, int) and boundary_row_id > 0:
+        row = conn.execute(
+            "SELECT role, active, content, display_metadata FROM messages WHERE id = ? AND session_id = ?",
+            (boundary_row_id, session_id),
+        ).fetchone()
+        if row is not None and row["role"] == "user" and row["active"]:
+            decoded = {"role": "user", "content": _decode_content(row["content"]),
+                       "display_metadata": _decode_display_metadata(row["display_metadata"])}
+            handoff, _live_view = split_user_originated_turn(decoded)
+            return boundary_row_id, handoff is not None, active_ids
+    # Fallback: target the newest active 'user' row after the last assistant reply (including
+    # internal notices such as async_delegation_complete so a refused notice never rewinds a
+    # prior accepted human turn), else the newest user-originated turn.
+    rows = conn.execute(
+        "SELECT id, role, content, display_kind, display_metadata FROM messages "
+        "WHERE session_id = ? AND active = 1 ORDER BY id",
+        (session_id,),
+    ).fetchall()
+    last_assistant_idx = max((i for i, r in enumerate(rows) if r["role"] == "assistant"), default=-1)
+    tail_users = [r for r in rows[last_assistant_idx + 1:] if r["role"] == "user"]
+    if tail_users:
+        target = tail_users[-1]
+        decoded = {"role": "user", "content": _decode_content(target["content"]),
+                   "display_metadata": _decode_display_metadata(target["display_metadata"])}
+        handoff, _live_view = split_user_originated_turn(decoded)
+        return int(target["id"]), handoff is not None, active_ids
+    for row in reversed(rows):
+        if row["role"] != "user":
+            continue
+        decoded = {"role": "user", "content": _decode_content(row["content"]),
+                   "display_kind": row["display_kind"],
+                   "display_metadata": _decode_display_metadata(row["display_metadata"])}
+        if user_originated_turn_view(decoded) is not None:
+            handoff, _live_view = split_user_originated_turn(decoded)
+            return int(row["id"]), handoff is not None, active_ids
+    return None
+
+
 def retain_refused_turn_for_display(
     holder: StoreHolder, session_id: str, *, notice: str, boundary_row_id: Optional[int] = None,
+    compaction_rollback: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Take a just-safety-refused turn out of the model context, keeping the user's message on screen. The
     whole turn (the target user row and every later active row) is soft-deleted as ``/undo`` does, and in the
     SAME write transaction the target row is re-surfaced into the display projection (``compacted = 1``)
-    tagged ``content_refused`` with *notice* in its display metadata; ``active`` stays 0. Targets
-    ``boundary_row_id`` when it is an active user row, else the newest user turn. Returns True when a turn
-    was retained, False when there was nothing to retain."""
+    tagged ``content_refused`` with *notice* in its display metadata; ``active`` stays 0. When
+    ``compaction_rollback`` is provided (an unvalidated in-place compaction committed during the same
+    refused turn), the failed compaction generation is rolled back atomically in the SAME transaction
+    before rewinding the refused turn. Targets ``boundary_row_id`` when it is an active user row, else
+    the newest user turn. Returns True when a turn was retained, False when there was nothing to retain."""
+    if compaction_rollback is not None:
+        def _do_with_rollback(conn) -> bool:
+            rolled_back = _apply_compaction_rollback_in_txn(holder, conn, session_id, compaction_rollback)
+            plan = _plan_refused_retention_on_conn(conn, session_id, boundary_row_id if rolled_back else None)
+            if plan is None:
+                return False
+            target_row_id, preserve_handoff, expected_active_ids = plan
+            rewind_in_transaction(
+                holder, conn, session_id, target_row_id,
+                preserve_compaction_handoff=preserve_handoff, expected_active_ids=expected_active_ids)
+            row = conn.execute(
+                "SELECT display_metadata FROM messages WHERE id = ? AND session_id = ?",
+                (target_row_id, session_id)).fetchone()
+            if row is None:
+                return False
+            meta = _decode_display_metadata(row["display_metadata"]) or {}
+            meta[CONTENT_REFUSED_METADATA_KEY] = {"notice": notice}
+            conn.execute(
+                "UPDATE messages SET compacted = 1, display_kind = ?, display_metadata = ? "
+                "WHERE id = ? AND session_id = ?",
+                (CONTENT_REFUSED_DISPLAY_KIND, _encode_display_metadata(meta), target_row_id, session_id))
+            return True
+
+        return bool(holder._execute_write(_do_with_rollback))
+
     plan = _plan_refused_retention(holder, session_id, boundary_row_id)
     if plan is None:
         return False
@@ -95,23 +214,10 @@ def _plan_refused_retention(holder: StoreHolder, session_id: str, boundary_row_i
     """``(target_row_id, preserve_compaction_handoff, expected_active_ids)`` for the rewind that retains the
     refused turn, or ``None`` when there is nothing to retain. ``boundary_row_id`` is the target when it
     resolves to an active ``user`` row of the session; the active-id pin alone guards the write. Otherwise
-    the newest user turn is the target."""
-    from session_rules.turns import split_user_originated_turn
-    if isinstance(boundary_row_id, int) and boundary_row_id > 0:
-        with holder._read_ctx() as conn:
-            row = conn.execute(
-                "SELECT role, active, content, display_metadata FROM messages "
-                "WHERE id = ? AND session_id = ?", (boundary_row_id, session_id)).fetchone()
-        if row is not None and row["role"] == "user" and row["active"]:
-            decoded = {"role": "user", "content": _decode_content(row["content"]),
-                       "display_metadata": _decode_display_metadata(row["display_metadata"])}
-            handoff, _live_view = split_user_originated_turn(decoded)
-            return boundary_row_id, handoff is not None, get_active_message_ids(holder, session_id)
-    try:
-        plan = plan_user_turn_rewind(holder, session_id, -1)
-    except RewindTargetUnavailableError:
-        return None
-    return plan.target_row_id, plan.scaffold is not None, plan.expected_active_ids
+    the newest trailing user row (including internal notices after the last assistant reply) or the newest
+    user-originated turn is the target."""
+    with holder._read_ctx() as conn:
+        return _plan_refused_retention_on_conn(conn, session_id, boundary_row_id)
 
 
 def rewind_user_turn(

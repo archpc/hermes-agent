@@ -732,6 +732,7 @@ class SubagentIdParams(SessionParams):
 class SubagentInterruptResult(Result):
     found: bool
     subagent_id: str
+    reason: str | None = None
 
 
 method("subagent.interrupt", params=SubagentIdParams, result=SubagentInterruptResult,

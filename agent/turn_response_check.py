@@ -200,6 +200,8 @@ def check_api_response(
 
     # Fold provider usage into compressor / anchors / session counters / state.db
     # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
+    # The model accepted the current transcript, so any pending in-place compaction is validated.
+    agent._unvalidated_compaction_rollback = None
     _usage_outcome = record_response_usage(
         agent, response, messages=messages, api_call_count=api_call_count,
         api_duration=api_duration, compression_attempts=compression_attempts,

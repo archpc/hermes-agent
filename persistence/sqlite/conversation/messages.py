@@ -369,10 +369,14 @@ class SQLiteMessageRepository:
                               rewound_count=outcome.rewound_count, turns_undone=outcome.turns_undone)
 
     def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str,
-                                        boundary_row_id: Optional[MessageId] = None) -> bool:
+                                        boundary_row_id: Optional[MessageId] = None,
+                                        compaction_rollback: Optional[Mapping[str, Any]] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return retain_refused_turn_for_display(holder, session_id, notice=notice, boundary_row_id=boundary_row_id)
+            return retain_refused_turn_for_display(
+                holder, session_id, notice=notice, boundary_row_id=boundary_row_id,
+                compaction_rollback=None if compaction_rollback is None else dict(compaction_rollback),
+            )
 
     def compact(self, session_id: SessionId, replacement: Sequence[NewMessage], *,
                 watermark: Optional[Watermark] = None, carried_tail_count: int = 0,

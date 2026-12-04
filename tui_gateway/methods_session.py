@@ -2087,7 +2087,8 @@ def _(rid, params: dict) -> dict:
 def _(rid, params: dict) -> dict:
     """Queue steering text into a live delegated child (the in-flight tool call is never cut). "queued"
     is not "delivered": a child past its final tool batch surfaces ``missed_steer`` on the parent entry."""
-    from agent.subagents.spawn import steer_subagent
+    from agent.subagents import registry
+    from .methods_subagents import _recent_owned_subagent_finished, _visible_subagent_records
     if not (subagent_id := _str_param(params, "subagent_id")):
         return _err(rid, 4000, "subagent_id required")
     if not (text := (params.get("text") or "").strip()):
@@ -2096,9 +2097,30 @@ def _(rid, params: dict) -> dict:
         return err
     owner_id = _str_param(params, "session_id")
     transport, owner = _current_session_steer_authority(owner_id)
-    queued = transport is not None and owner is not None and steer_subagent(
-        subagent_id, text, owner_session_id=owner_id, owner_transport=transport, owner_session_record=owner)
-    return _ok(rid, {"status": "queued" if queued else "rejected", "subagent_id": subagent_id, "text": text})
+    if transport is None or owner is None:
+        return _ok(rid, {"status": "rejected", "subagent_id": subagent_id, "text": text,
+                         "reason": "not_owned_or_inactive"})
+    record = next((r for r in _visible_subagent_records(owner_id, transport, owner)
+                   if r.get("subagent_id") == subagent_id), None)
+    child = record.get("agent") if record else None
+    if child is not None:
+        with registry._active_subagents_lock:
+            live = registry._active_subagents.get(subagent_id)
+            if live is not None and live.get("agent") is child:
+                if not live.get("accepting_steer", False):
+                    return _ok(rid, {"status": "rejected", "subagent_id": subagent_id, "text": text,
+                                     "reason": "not_accepting_steer"})
+                try:
+                    queued = bool(child.steer(text))
+                except Exception:
+                    queued = False
+                if queued:
+                    return _ok(rid, {"status": "queued", "subagent_id": subagent_id, "text": text})
+                return _ok(rid, {"status": "rejected", "subagent_id": subagent_id,
+                                 "text": text, "reason": "not_accepting_steer"})
+    reason = ("already_finished" if _recent_owned_subagent_finished(subagent_id, owner.get("agent"))
+              else "not_owned_or_inactive")
+    return _ok(rid, {"status": "rejected", "subagent_id": subagent_id, "text": text, "reason": reason})
 
 
 @method("spawn_tree.save")

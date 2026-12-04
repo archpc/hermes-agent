@@ -575,7 +575,8 @@ class CLIChatTurnMixin:
                     try:  # best-effort: a refusal must never crash turn teardown
                         _store.messages.retain_refused_turn_for_display(
                             _refused_sid, notice=CONTENT_REFUSED_NOTICE,
-                            boundary_row_id=(turn.result or {}).get("refused_turn_boundary_row_id"))
+                            boundary_row_id=(turn.result or {}).get("refused_turn_boundary_row_id"),
+                            compaction_rollback=(turn.result or {}).get("compaction_rollback"))
                     except Exception:
                         logging.getLogger("hermes").warning(
                             "content-policy refusal: could not retain the refused turn for %s", _refused_sid,

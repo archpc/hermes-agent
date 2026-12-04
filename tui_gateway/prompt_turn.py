@@ -927,7 +927,8 @@ def _retain_refused_turn(agent, result: dict) -> None:
         return
     try:
         store.messages.retain_refused_turn_for_display(
-            sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=result.get("refused_turn_boundary_row_id"))
+            sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=result.get("refused_turn_boundary_row_id"),
+            compaction_rollback=result.get("compaction_rollback"))
     except Exception:  # best-effort: a refusal must never crash turn teardown
         logger.warning("content-policy refusal: could not retain the refused turn for %s", sid, exc_info=True)
 

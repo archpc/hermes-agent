@@ -35,9 +35,29 @@ def handlers(connection):
            for name in ('subagent.steer', 'subagent.interrupt')}}
 
 
+def _recent_owned_subagent_finished(registry, subagent_id: str, target_sids: frozenset, expected_db=None) -> bool:
+    """True only when *subagent_id* is a recently finished child of THIS session's lineage
+    in the same profile store (never reveals foreign sessions' or foreign profiles' subagent ids)."""
+    if not target_sids:
+        return False
+    with registry._active_subagents_lock:
+        recent = registry._recent_subagents.get(subagent_id)
+    if not isinstance(recent, dict):
+        return False
+    expected_key = _store_key(expected_db)
+    recent_key = recent.get('owner_store_key')
+    if expected_key is not None and isinstance(recent_key, str) and recent_key and recent_key != expected_key:
+        return False
+    owners = set(recent.get('ancestor_owner_session_ids') or ())
+    if recent.get('owner_agent_session_id'):
+        owners.add(str(recent['owner_agent_session_id']))
+    return bool(owners & target_sids)
+
+
 async def subagent_control(connection, ref, params, *, steer):
-    """Desktop's per-child Steer / Stop: only a child of THIS session's live agent (the
-    ``subagent.list`` rule). The sidecar handler never held an authority session."""
+    """Per-child Steer / Stop: resolves owned live children using the same durable conversation-lineage
+    and same-profile-store boundary as ``subagent.list`` so parent agent eviction or rebuild does not
+    orphan live workers from control. Route and ``session:control`` authorization remain enforced."""
     fields = {'session_id', 'profile', 'subagent_id'} | ({'text'} if steer else set())
     if (set(params) - fields or not ref.session_id or any(not isinstance(params.get(k), str) or not params[k]
                                                            for k in fields - {'profile'})):
@@ -48,17 +68,29 @@ async def subagent_control(connection, ref, params, *, steer):
     live, sub = connection.authority.sessions[ref.session_id], params['subagent_id']
     with live.event_stream.lock:
         _require_current_route(connection.authority, ref)
-        child = next((r['agent'] for r in _owner_objects(connection.authority, ref)[1] if r.get('subagent_id') == sub), None)
+        records = _owner_objects(connection.authority, ref, include_fallback_evicted=True)[1]
+        child = next((r['agent'] for r in records if r.get('subagent_id') == sub), None)
+        expected_db = getattr(connection.authority, 'persistence', None)
+        target_sids = _compression_lineage(expected_db, physical_target(connection.authority, ref))
+    from agent.subagents import registry
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
-        return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
-                'subagent_id': sub}
-    from agent.subagents import registry
+        if child is not None:
+            interrupted = bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})'))
+            return {'found': interrupted, 'subagent_id': sub,
+                    'reason': 'interrupted' if interrupted else 'not_running'}
+        reason = 'already_finished' if _recent_owned_subagent_finished(registry, sub, target_sids, expected_db) else 'not_owned_or_inactive'
+        return {'found': False, 'subagent_id': sub, 'reason': reason}
     with registry._active_subagents_lock:  # linearized with the child's final steer drain
         record = registry._active_subagents.get(sub)
-        queued = bool(child is not None and record and record.get('agent') is child and record.get('accepting_steer')
-                      and child.steer(params['text']))
-    return {'status': 'queued' if queued else 'rejected', 'subagent_id': sub, 'text': params['text']}
+        if child is not None and record and record.get('agent') is child:
+            if not record.get('accepting_steer'):
+                return {'status': 'rejected', 'subagent_id': sub, 'text': params['text'], 'reason': 'not_accepting_steer'}
+            queued = bool(child.steer(params['text']))
+            return {'status': 'queued' if queued else 'rejected', 'subagent_id': sub, 'text': params['text'],
+                    'reason': 'queued' if queued else 'not_accepting_steer'}
+    reason = 'already_finished' if _recent_owned_subagent_finished(registry, sub, target_sids, expected_db) else 'not_owned_or_inactive'
+    return {'status': 'rejected', 'subagent_id': sub, 'text': params['text'], 'reason': reason}
 
 
 async def show_tools(connection, ref, params):
@@ -275,7 +307,7 @@ def _project(authority, ref, params, kind, lineage=frozenset()):
         # route moved on to another conversation.
         return {'control': control_snapshot(authority, ref)}
     _require_current_route(authority, ref)
-    agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind == 'subagents')
+    agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
     if kind == 'subagents':
         return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
     if kind == 'tail':
@@ -296,7 +328,7 @@ async def _owned_targets(connection, ref, params, *, select):
 
     def targets(lineage):
         _require_current_route(authority, ref)
-        agent, records = _owner_objects(authority, ref)
+        agent, records = _owner_objects(authority, ref, include_fallback_evicted=True)
         module = sys.modules.get('terminal_backends.process_registry')
         if module is None:
             return None, []

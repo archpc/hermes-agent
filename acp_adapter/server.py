@@ -1023,7 +1023,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     try:  # best-effort: a refusal must never crash turn teardown
                         _adb.messages.retain_refused_turn_for_display(
                             _refused_sid, notice=CONTENT_REFUSED_NOTICE,
-                            boundary_row_id=result.get("refused_turn_boundary_row_id"))
+                            boundary_row_id=result.get("refused_turn_boundary_row_id"),
+                            compaction_rollback=result.get("compaction_rollback"))
                     except Exception:
                         logger.warning("content-policy refusal: could not retain the refused turn for %s",
                                        _refused_sid, exc_info=True)

@@ -27,8 +27,9 @@ def _owned_subagent_records(session_id, transport, owner):
 
 
 def _visible_subagent_records(session_id, transport, owner):
-    """Read-only roster for ``subagent.list``: the exact-owner records PLUS children whose durable
-    conversation lineage (``owner_agent_session_id`` resolved to its compression tip) is this
+    """Owned live-child roster for ``subagent.list``, ``subagent.interrupt``, ``subagent.steer``,
+    and ``subagent.tail``: the exact-owner records PLUS children whose durable conversation lineage
+    (``owner_agent_session_id`` resolved to its compression tip, same profile store) matches this
     session's agent — the same spine ``delegate_task(action="list")`` walks in-process.
 
     Spawn freezes ``owner_session_id`` to the UI session id of that moment; a Desktop reconnect /
@@ -161,6 +162,18 @@ def _failed_delegations(session_id, owner):
         return []
 
 
+def _recent_owned_subagent_finished(subagent_id: str, parent_agent) -> bool:
+    """True only when *subagent_id* is a recently finished child of *parent_agent*'s conversation
+    (never reveals foreign sessions' subagent ids)."""
+    from agent.subagents.registry import _active_subagents_lock, _owns_subagent_record, _recent_subagents
+
+    if parent_agent is None:
+        return False
+    with _active_subagents_lock:
+        recent = _recent_subagents.get(subagent_id)
+    return isinstance(recent, dict) and _owns_subagent_record(recent, parent_agent)
+
+
 @method("subagent.interrupt")
 def _(rid, params):
     from agent.interrupt_compat import request_hard_interrupt
@@ -172,17 +185,21 @@ def _(rid, params):
     transport, owner = _current_session_steer_authority(session_id)
     if transport is None or owner is None:
         return _err(rid, 4001, "session not found or not owned by this transport")
-    record = next((r for r in _owned_subagent_records(session_id, transport, owner)
+    record = next((r for r in _visible_subagent_records(session_id, transport, owner)
                    if r.get("subagent_id") == subagent_id), None)
     agent = record.get("agent") if record else None
     # Interrupt the authorized object, never re-resolve a globally recyclable id.
-    found = False
     if agent is not None:
+        found = False
         try:
             found = bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
         except Exception:
             logger.debug("subagent interrupt failed", exc_info=True)
-    return _ok(rid, {"found": found, "subagent_id": subagent_id})
+        return _ok(rid, {"found": found, "subagent_id": subagent_id,
+                         "reason": "interrupted" if found else "not_running"})
+    reason = ("already_finished" if _recent_owned_subagent_finished(subagent_id, owner.get("agent"))
+              else "not_owned_or_inactive")
+    return _ok(rid, {"found": False, "subagent_id": subagent_id, "reason": reason})
 
 
 @method("subagent.tail")
@@ -195,7 +212,7 @@ def _(rid, params):
     if transport is None or owner is None:
         return _err(rid, 4001, "session not found or not owned by this transport")
     result = {"subagent_id": subagent_id, "available": False, "text": "", "truncated": False}
-    record = next((r for r in _owned_subagent_records(session_id, transport, owner)
+    record = next((r for r in _visible_subagent_records(session_id, transport, owner)
                    if r.get("subagent_id") == subagent_id), None)
     path = getattr(record.get("agent"), "_live_transcript_path", None) if record else None
     if not path:

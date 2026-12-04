@@ -298,9 +298,14 @@ def test_list_follows_the_conversation_across_ui_sid_and_compression_rotation(ru
         assert [r["subagent_id"] for r in call("subagent.list", session_id="ui-new2")["result"]["subagents"]] == ["child"]
         assert call("subagent.list", session_id="ui-other")["result"]["subagents"] == []
         assert "error" in call("subagent.list", session_id="ui-new2", via=SimpleNamespace(write=lambda frame: True))
-        # Visibility widened, authority not: control from the rotated sid is still refused.
-        assert not call("subagent.interrupt", session_id="ui-new2", subagent_id="child")["result"]["found"]
+        # Unified durable ownership: control follows the conversation lineage on the authenticated transport,
+        # while foreign conversations and foreign transports remain denied.
+        assert not call("subagent.interrupt", session_id="ui-other", subagent_id="child")["result"]["found"]
+        assert "error" in call("subagent.interrupt", session_id="ui-new2", subagent_id="child",
+                               via=SimpleNamespace(write=lambda frame: True))
         assert stopped == []
+        assert call("subagent.interrupt", session_id="ui-new2", subagent_id="child")["result"]["found"]
+        assert len(stopped) == 1
     finally:
         _unregister_subagent("child")
         persistence.close()

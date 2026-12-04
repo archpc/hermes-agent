@@ -202,7 +202,14 @@ class GatewayProcessView:
         self._subagents_polled = 0.0  # the next tick re-reads the roster
         if ok:
             return {"action": action, "subagent_id": subagent_id, "status": status, "note": note}
-        return {"error": failure.format(sid=subagent_id)}
+        reason = result.get("reason")
+        if reason in {"already_finished", "not_accepting_steer"}:
+            return {"error": failure.format(sid=subagent_id)}
+        verb = "steer" if action == "steer" else "interrupt"
+        return {
+            "error": f"Could not {verb} '{subagent_id}' — subagent is not controllable from this session handle "
+                     f"({reason or 'not found or detached'})."
+        }
 
 
 class LocalSubagents:
