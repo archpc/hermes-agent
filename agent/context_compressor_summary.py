@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
@@ -12,6 +13,39 @@ if TYPE_CHECKING:
     from agent.context_compressor import _HandoffScan
 
 logger = logging.getLogger(__name__)
+
+# The retry marker is prompt scaffolding, not source material. A summarizer can echo it into its
+# output (it sits in the user slot), so it is stripped before the summary is committed — otherwise a
+# cache-busting device would leak into every later iterative-update prompt.
+_SUMMARY_RETRY_MARKER_RE = re.compile(
+    r"\n*\[\s*summary\s+retry\s+[\d@.\-]+\s*:[^\]]*?\]", re.IGNORECASE | re.DOTALL
+)
+
+
+def apply_summary_retry_cache_bust(compressor: Any, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Append a retry marker to the final message so retries never re-send a byte-identical body."""
+    compressor._summary_attempts_since_success = int(getattr(compressor, "_summary_attempts_since_success", 0) or 0) + 1
+    armed = float(getattr(compressor, "_summary_failure_cooldown_until", 0) or 0)
+    prior_failure = compressor._summary_attempts_since_success > 1 or bool(armed)
+    attempt_id = f"{compressor._summary_attempts_since_success}@{armed:.6f}" if armed else str(compressor._summary_attempts_since_success)
+    out = list(messages)
+    if prior_failure and out:
+        out[-1] = {
+            **out[-1],
+            "content": (out[-1].get("content") or "") + (
+                f"\n\n[summary retry {attempt_id}: the previous attempt on this same input "
+                "failed to produce a usable summary. Regenerate the complete structured summary.]"
+            ),
+        }
+    return out
+
+
+def strip_summary_retry_marker(content: str, where: str) -> str:
+    """Strip echoed retry scaffolding and fail if nothing remains."""
+    cleaned = _SUMMARY_RETRY_MARKER_RE.sub("", content).rstrip()
+    if not cleaned.strip():
+        raise RuntimeError(f"Context compression LLM returned empty content {where}")
+    return cleaned
 
 
 def accepts_keyword_argument(callable_obj: Any, name: str) -> bool:

@@ -307,6 +307,13 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
                      "progress: an interrupted task below was stuck, not stopped by you or the user.")
     if evt.get("error") and not results:
         lines += ["--- ERROR ---", f"The batch did not complete successfully: {evt['error']}"]
+        if any(str(g).startswith("Review:") for g in goals):
+            try:
+                from agent.review_telemetry import on_review_completion
+                if note := on_review_completion(deleg_id, [], completed_at=completed_at):
+                    lines += ["", note]
+            except Exception:
+                pass
         return "\n".join(lines)
     # Config-level rejection notice BEFORE the per-task wall — a rejected
     # delegation model fails every task identically and must not stay buried.
@@ -336,6 +343,17 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         if r.get("live_transcript"):
             lines.append(f"Full live transcript (complete tool/assistant trace): {r['live_transcript']}")
         lines += _process_accounting_lines(r)
+    # Review lifecycle (observability, never enforcement): when this delegation was a /review, record
+    # the verdict parsed from the reviewer's own trailer and surface the next required action.
+    # Only a /review batch pays the log lookup: reviews are addressed "Review: ..." by construction,
+    # so an ordinary delegation never scans the review log.
+    if any(str(g).startswith("Review:") for g in goals):
+        try:
+            from agent.review_telemetry import on_review_completion
+            if note := on_review_completion(deleg_id, results, completed_at=completed_at):
+                lines += ["", note]
+        except Exception:
+            pass
     return "\n".join(lines)
 
 

@@ -2186,6 +2186,7 @@ class ContextCompressor(
         # named in the user-visible warning and falls back to the main model (#116472).
         self._last_aux_resolved_model = None
         self._consecutive_timeout_failures = self._consecutive_truncation_failures = 0
+        self._summary_attempts_since_success = 0
         # Sustained-overload escalation bookkeeping (#123167): per-session, reset by success.
         self._consecutive_overload_aborts = 0
         self._last_summary_overload_degraded = False
@@ -2502,6 +2503,7 @@ class ContextCompressor(
             return
         self._summary_failure_cooldown_until, self._last_summary_error = 0.0, None
         self._consecutive_timeout_failures = self._consecutive_truncation_failures = 0
+        self._summary_attempts_since_success = 0
         self._cooldown_persist_failed = False
         ContextCompressor._durable_write(self, "clear_compression_failure_cooldown", "compression failure cooldown clear")
 
@@ -3448,6 +3450,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         routes through main-model fallback + cooldown instead of wiping the compacted turns."""
         # call_llm writes the route it actually selected; never pre-resolve a second, stale pair.
         _aux_route: dict[str, str] = {}
+        from agent.context_compressor_summary import apply_summary_retry_cache_bust, strip_summary_retry_marker
+        messages = apply_summary_retry_cache_bust(self, messages)
         call_kwargs: dict[str, Any] = {
             "task": "compression",
             "main_runtime": {
@@ -3519,16 +3523,12 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # every subsequent iterative update prompt, compounding the loss across compactions. Treat it as a
         # failure so it routes through the same main-model fallback + abort machinery as other degraded
         # responses instead of becoming a checkpoint. (Ported from earendil-works/pi#7048.)
-        # A length stop means the merged rolling summary is partial — persisting it would silently drop the
-        # tail of the merge and feed the cut-off text into every later micro-compact pass. Leave the
-        # exchange unabsorbed instead; a later pass retries it. (Same class as _generate_summary's guard;
-        # pi#7048.)
         if _response_finish_reason(response) == "length":
             raise RuntimeError(
                 f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
                 f"token cap and the summary is incomplete {where}"
             )
-        return content
+        return strip_summary_retry_marker(content, where)
 
     def _generate_summary(
         self, turns_to_summarize: list[dict[str, Any]], focus_topic: Optional[str] = None,
@@ -3611,6 +3611,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self._clear_compression_failure_cooldown()
         self._summary_model_fallen_back = False
         self._last_summary_error = None
+        self._summary_attempts_since_success = 0
         self._clear_terminal_summary_failures()
         # The provider answered a summary again: the sustained-overload budget restarts (#123167).
         self._reset_consecutive_overload_aborts()

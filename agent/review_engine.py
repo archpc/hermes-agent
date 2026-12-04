@@ -16,6 +16,24 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+try:
+    from agent import review_telemetry
+except Exception:  # telemetry is optional infrastructure; /review must survive its absence
+    review_telemetry = None  # type: ignore[assignment]
+
+# Fallback for the reviewer's machine-readable trailer, used only when the telemetry module is
+# unavailable; tests assert it matches review_telemetry.VERDICT_TRAILER_INSTRUCTIONS.
+_TRAILER_FALLBACK = (
+    "End your response with exactly these three lines, in this order, with no other text after them:\n"
+    "VERDICT: <confirmed|material_correction|blocking_defect|unsupported|inconclusive>\n"
+    "SEVERITY: <none|low|medium|high>\n"
+    "CORRECTION: <one sentence naming the required fix, or 'none'>"
+)
+
+
+def _trailer_instructions() -> str:
+    return getattr(review_telemetry, "VERDICT_TRAILER_INSTRUCTIONS", "") or _TRAILER_FALLBACK
+
 logger = logging.getLogger(__name__)
 
 # How many recent chat messages (user + assistant turns) the reviewer gets.
@@ -99,7 +117,7 @@ def collect_parent_loaded_skills(parent_agent, messages: list[dict[str, Any]], l
 def build_review_task(snapshot: list[dict[str, str]], user_prompt: str = "", loaded_skills: Optional[list[str]] = None) -> tuple:
     """Compose a viewer-friendly goal and the complete reviewer briefing."""
     focus = " ".join(user_prompt.split())
-    goal = f"Review: {focus}" if focus else "Review recent work"
+    goal = f"Review: {focus}" if focus else "Review: recent work"
     if len(goal) > 80:
         goal = goal[:79].rstrip() + "…"
     # The goal is also the live worker label; keep the full instructions in context.
@@ -132,6 +150,8 @@ def build_review_task(snapshot: list[dict[str, str]], user_prompt: str = "", loa
         "Your review is delivered back into that conversation, addressed to "
         "the primary agent and its user. Be direct and specific; do not "
         "soften findings.",
+        "",
+        _trailer_instructions(),
     ]
     return goal, "\n".join(lines)
 
@@ -178,6 +198,21 @@ def start_review(parent_agent, messages: list[dict[str, Any]], user_prompt: str 
     if not isinstance(result, dict):
         raise ValueError(f"Review dispatch failed: {raw!r}")
     result.setdefault("review_model", (credentials_cfg or {}).get("model") or "")
+    # Observability for the ratified escalation policy (never enforcement): one append-only event per
+    # dispatched review, so coverage and reviewer attribution are measurable from a durable log.
+    # Guarded: telemetry must never turn a dispatched review into a raised command error, because the
+    # delegation id returned here is the only handle to the reviewer already running.
+    try:
+        review_telemetry.record_dispatch(
+            reviewer_model=str((credentials_cfg or {}).get("model") or ""),
+            origin_model=str(getattr(parent_agent, "model", "") or ""),
+            trigger="review_command",
+            delegation_id=str(result.get("delegation_id") or ""),
+            session_id=str(getattr(parent_agent, "session_id", "") or ""),
+            goal=goal, focus=user_prompt,
+        )
+    except Exception:
+        logger.debug("review telemetry dispatch record failed", exc_info=True)
     return result
 
 
