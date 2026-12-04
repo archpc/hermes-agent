@@ -545,6 +545,13 @@ def _build_children(
         if _t_images:
             with _quiet("Could not attach images to child %d", i):
                 child._delegate_images = _t_images
+        _raw_skills = t.get("skills")
+        if isinstance(_raw_skills, str):
+            _raw_skills = [_raw_skills]
+        if isinstance(_raw_skills, (list, tuple)):
+            _t_skills = [s.strip() for s in _raw_skills if isinstance(s, str) and s.strip()]
+            if _t_skills:
+                child._delegate_skills = _t_skills
         # Tee progress events into the live transcript (wrapper keeps the
         # _flush contract and swallows writer failures).
         _writer = live_writers[i] if i < len(live_writers) else None
@@ -612,7 +619,7 @@ def delegate_task(
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
-    credentials_cfg: Optional[dict[str, Any]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None, skills: Optional[list[str]] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -665,6 +672,8 @@ def delegate_task(
         )
     max_children = _get_max_concurrent_children()
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    if not err and skills is not None and len(task_list) == 1 and task_list[0].get("skills") is None:
+        task_list = [{**task_list[0], "skills": skills}]
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:

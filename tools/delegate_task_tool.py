@@ -173,6 +173,11 @@ DELEGATE_TASK_SCHEMA = {
                             "them finish; a task with its own group returns alone when it finishes. Does not order "
                             "execution; if B needs A's output, dispatch B after A returns.",
                         ),
+                        "skills": _p(
+                            "array",
+                            "Optional skill names to preload into this child's task message.",
+                            items={"type": "string"},
+                        ),
                     },
                     "required": ["goal"],
                 },
@@ -277,7 +282,7 @@ registry.register(
         max_iterations=args.get("max_iterations"), role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
-        parent_agent=kw.get("parent_agent"),
+        parent_agent=kw.get("parent_agent"), skills=args.get("skills"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

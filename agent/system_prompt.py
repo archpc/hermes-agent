@@ -313,19 +313,62 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
     return " ".join(g for g in tool_guidance if g) or None
 
 
+_LEAF_SUBAGENT_SKILLS_STUB = (
+    "## Skills\n"
+    "Skills are loaded on demand. Use `skills_list(category=...)` to browse "
+    "available skills and `skill_view(name)` to load one before starting "
+    "specialized tasks."
+)
+
+
+def _is_leaf_subagent(agent: Any) -> bool:
+    """True for delegated leaf workers (subagent platform, not an orchestrator)."""
+    if getattr(agent, "platform", None) != "subagent":
+        return False
+    if getattr(agent, "_delegation_role", None) == "orchestrator":
+        return False
+    valid_tools = getattr(agent, "valid_tool_names", None) or ()
+    return "delegate_task" not in valid_tools
+
+
+def _leaf_subagent_skills_stub(valid_tools: Any) -> str:
+    """Compact (<300 chars) on-demand skill discovery stub for leaf subagents."""
+    has_list = "skills_list" in valid_tools
+    has_view = "skill_view" in valid_tools
+    if has_list and has_view:
+        return _LEAF_SUBAGENT_SKILLS_STUB
+    if has_list:
+        return (
+            "## Skills\n"
+            "Skills are loaded on demand. Use `skills_list(category=...)` to browse available skills."
+        )
+    if has_view:
+        return (
+            "## Skills\n"
+            "Skills are loaded on demand. Use `skill_view(name)` to load a skill before starting specialized tasks."
+        )
+    return ""
+
+
 def _skills_prompt(agent: Any) -> str:
-    """Skills index (empty without skills tools).  Focus mode demotes non-coding
-    categories to names-only — never hidden, every name stays visible."""
-    if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
+    """Skills index (empty without skills tools).  Leaf subagents receive a
+    compact on-demand discovery stub instead of the full skills index; nested
+    orchestrators and top-level sessions retain the full index.  Focus mode
+    demotes non-coding categories to names-only — never hidden, every name
+    stays visible."""
+    valid_tools = getattr(agent, "valid_tool_names", None) or ()
+    if not any(name in valid_tools for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
+    if _is_leaf_subagent(agent):
+        return _leaf_subagent_skills_stub(valid_tools)
     from tools import schemas as tool_schemas
-    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in valid_tools} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
-    return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
+    return _pb.build_skills_system_prompt(available_tools=valid_tools, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
 
