@@ -8,6 +8,7 @@ imported LAZILY inside each method — the mixin never imports ``cli`` at module
 from __future__ import annotations
 
 import json
+import os
 import queue
 import sys
 import threading
@@ -616,16 +617,21 @@ class CLIModalMixin:
     def _ring_bell(self, prompt: bool = False, context: str = "", detail: str = "") -> None:
         """Terminal bell (\\a) gated by ``display.bell_on_prompt`` (``prompt=True``, blocking modals)
         or ``display.bell_on_complete`` (end of turn); works over SSH. The same flag also emits the
-        OSC 9 / Warp OSC 777 desktop notification; ``context`` is the short notification body."""
+        OSC 9 / Warp OSC 777 desktop notification (wrapped in tmux DCS passthrough when ``TMUX`` is
+        set, keeping raw ``\\a`` outside so tmux bell-action still sees it); ``context`` is the
+        short notification body."""
         flag = "bell_on_prompt" if prompt else "bell_on_complete"
         if not getattr(self, flag, False) or getattr(self, "_terminal_io_broken", False):
             return
-        from hermes_cli.cli_terminal_mixin import _run_on_app_loop, _write_terminal_sequence
+        from hermes_cli.cli_terminal_mixin import _run_on_app_loop, _tmux_passthrough, _write_terminal_sequence
         from hermes_cli.terminal_notify import notification_sequence, write_tty
         body = context or (t("cli.modal.bell_input_needed") if prompt else t("cli.modal.bell_turn_complete"))
         try:
-            seq = "\a" + notification_sequence(
+            notify_seq = notification_sequence(
                 body, prompt=prompt, session_id=getattr(self, "session_id", "") or "", detail=detail)
+            if os.environ.get("TMUX"):
+                notify_seq = _tmux_passthrough(notify_seq)
+            seq = "\a" + notify_seq
         except Exception:
             return
         app = getattr(self, "_app", None)
