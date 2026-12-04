@@ -449,7 +449,8 @@ export function Journey({ gw, onClose, t }: JourneyProps) {
   const axisGap = Math.max(1, cols - 2 - data.axis.start.length - data.axis.end.length)
   const dataGrid = data.frames.at(-1)?.grid.filter(r => !rowText(r).trimStart().startsWith('trajectory')) ?? []
   const chartGrid = dataGrid.slice(-MAX_CHART_ROWS)
-  const listH = Math.max(3, rows - chartGrid.length - (data.categories?.length ? 11 : 10))
+  const summaryLines = !confirmDelete && !notice ? data.summary.length : 0
+  const listH = Math.max(3, rows - chartGrid.length - (data.categories?.length ? 11 : 10) - Math.max(0, summaryLines - 1))
   const start = windowStart(cursor, tree.length, listH)
 
   return (
@@ -507,7 +508,13 @@ export function Journey({ gw, onClose, t }: JourneyProps) {
           notice={notice}
           t={t}
         />
-        {!confirmDelete && !notice && data.summary.length ? <Hint t={t}>{data.summary.join(' · ')}</Hint> : null}
+        {!confirmDelete && !notice && data.summary.length
+          ? data.summary.map((line, i) => (
+              <Hint key={i} t={t}>
+                {line}
+              </Hint>
+            ))
+          : null}
         <Hint t={t}>
           {[
             T.journey.hint.move,

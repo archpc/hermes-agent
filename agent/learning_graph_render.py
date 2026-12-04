@@ -177,7 +177,13 @@ def _node_card(node: dict[str, Any]) -> dict[str, Any]:
         meta = f"{'profile memory' if node.get('memorySource') == 'profile' else 'memory'} · {date}"
     else:
         count = int(node.get("useCount", 0) or 0)
-        meta = " · ".join([str(node.get("category") or "skill"), date] + ([f"x{count}"] if count else []) + (["pinned"] if node.get("pinned") else []))
+        reuse_sessions = int(node.get("reuseSessions", 0) or 0)
+        meta = " · ".join(
+            [str(node.get("category") or "skill"), date]
+            + ([f"x{count}"] if count else [])
+            + ([f"{reuse_sessions} sess"] if reuse_sessions else [])
+            + (["pinned"] if node.get("pinned") else [])
+        )
     return {
         "glyph": MEMORY_GLYPH if mem else SKILL_GLYPH, "label": text if len(text) <= 26 else text[:23].rstrip() + "…",
         "meta": meta, "style": STYLE_MEMORY if mem else STYLE_SKILL,
@@ -404,7 +410,17 @@ def build_summary(payload: dict[str, Any]) -> list[str]:
     learned = stats.get("learned_skills", stats.get("nodes", 0))
     lines = [f"{learned} learned skills · {stats.get('memory_nodes', 0)} memories · {stats.get('related_edges', 0)} skill links"]
     extra = ([f"{stats['memory_skill_edges']} memory↔skill links"] if stats.get("memory_skill_edges") else []) + list(filter(None, [_peak_day(payload)]))
-    return lines + ([" · ".join(extra)] if extra else [])
+    if extra:
+        lines.append(" · ".join(extra))
+    reuse = payload.get("reuse") or {}
+    session_uses = int(reuse.get("total_session_uses", stats.get("total_session_uses", 0)) or 0)
+    retrievals = int(reuse.get("total_retrievals", stats.get("total_retrievals", 0)) or 0)
+    reused = int(reuse.get("reused_skills", stats.get("reused_skills", 0)) or 0)
+    if session_uses or retrievals:
+        lines.append(
+            f"reuse: {session_uses} session uses ({retrievals} retrievals) · {reused} reused (2+ sessions)"
+        )
+    return lines
 
 
 def render_frames(payload: dict[str, Any], *, cols: int = 80, rows: int = 16, frames: int = 48) -> dict[str, Any]:

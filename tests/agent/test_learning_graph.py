@@ -112,3 +112,117 @@ def test_foreground_created_skill_is_in_journey_before_first_use(tmp_path):
 
     assert "fresh-learn-skill" in skill_nodes
     assert "hand-written" not in skill_nodes
+
+
+def test_reuse_telemetry_deduplicates_sessions_and_separates_acquisition_retrieval_reuse(tmp_path):
+    """Multiple skill_view calls in one session count as multiple retrievals but 1 session reuse;
+    subagents and failed skill_view calls are excluded; newly acquired skills with 0 loads remain
+    in the graph with zero retrieval/reuse counts."""
+    import json
+    import sqlite3
+    from tools import skill_usage
+
+    home = tmp_path / ".hermes"
+    for name in ("alpha-skill", "beta-skill", "fresh-skill"):
+        (home / "skills" / "demo" / name).mkdir(parents=True)
+        (home / "skills" / "demo" / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: d.\n---\n\n# {name}\n", encoding="utf-8"
+        )
+
+    db_path = home / "state.db"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+        "role TEXT NOT NULL, tool_name TEXT, tool_calls TEXT, content TEXT, timestamp REAL NOT NULL)"
+    )
+    con.executemany(
+        "INSERT INTO sessions (id, source) VALUES (?, ?)",
+        [("s1", "cli"), ("s2", "cli"), ("s_sub", "subagent")],
+    )
+    rows = [
+        # alpha-skill loaded twice in s1 (2 retrievals, 1 session) and once in s2 (2nd session)
+        ("s1", "tool", "skill_view", json.dumps({"success": True, "name": "alpha-skill"}), 1_700_000_100),
+        ("s1", "tool", "skill_view", json.dumps({"success": True, "name": "alpha-skill"}), 1_700_000_200),
+        ("s2", "tool", "skill_view", json.dumps({"success": True, "name": "alpha-skill"}), 1_700_086_400),
+        # beta-skill loaded once in s1 (1-off) + failed load + subagent load (both excluded)
+        ("s1", "tool", "skill_view", json.dumps({"success": True, "name": "beta-skill"}), 1_700_000_300),
+        ("s2", "tool", "skill_view", json.dumps({"success": False, "error": "missing"}), 1_700_086_500),
+        ("s_sub", "tool", "skill_view", json.dumps({"success": True, "name": "beta-skill"}), 1_700_086_600),
+    ]
+    con.executemany(
+        "INSERT INTO messages (session_id, role, tool_name, content, timestamp) VALUES (?, ?, ?, ?, ?)",
+        rows,
+    )
+    con.commit()
+    con.close()
+
+    token = set_hermes_home_override(home)
+    try:
+        for name in ("alpha-skill", "beta-skill", "fresh-skill"):
+            skill_usage.record_created(name, agent_created=True)
+        graph = learning_graph.build_learning_graph()
+    finally:
+        reset_hermes_home_override(token)
+
+    by_id = {n["id"]: n for n in graph["nodes"] if n["kind"] == "skill"}
+    assert by_id["alpha-skill"]["retrievalCount"] == 3
+    assert by_id["alpha-skill"]["reuseSessions"] == 2
+    assert by_id["alpha-skill"]["firstReuseAt"] == 1_700_000_100
+    assert by_id["alpha-skill"]["lastReuseAt"] == 1_700_086_400
+
+    assert by_id["beta-skill"]["retrievalCount"] == 1
+    assert by_id["beta-skill"]["reuseSessions"] == 1
+
+    assert by_id["fresh-skill"]["retrievalCount"] == 0
+    assert by_id["fresh-skill"]["reuseSessions"] == 0
+
+    reuse = graph["reuse"]
+    assert reuse["total_retrievals"] == 4
+    assert reuse["total_session_uses"] == 3
+    assert reuse["reused_skills"] == 1
+    assert reuse["one_off_skills"] == 1
+    assert len(reuse["buckets"]) == 2
+    assert "state.db" in reuse["attribution_note"]
+
+
+def test_reuse_telemetry_fts_and_full_scan_parity(tmp_path):
+    """FTS5 index path and full-table fallback return identical reuse telemetry,
+    and an active fts_rebuild_high_water falls back to full scan."""
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "state.db"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+        "role TEXT NOT NULL, tool_name TEXT, tool_calls TEXT, content TEXT, timestamp REAL NOT NULL)"
+    )
+    con.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute(
+        "CREATE VIRTUAL TABLE messages_fts USING fts5(content, tool_name, tool_calls, content='messages', content_rowid='id')"
+    )
+    con.execute("INSERT INTO sessions (id, source) VALUES ('s1', 'cli'), ('s2', 'cli')")
+    rows = [
+        ("s1", "tool", "skill_view", json.dumps({"success": True, "name": "alpha-skill"}), 1_700_000_100),
+        ("s2", "tool", "skill_view", json.dumps({"success": True, "name": "alpha-skill"}), 1_700_086_400),
+        ("s1", "tool", "terminal", json.dumps({"exit_code": 0}), 1_700_000_150),
+    ]
+    con.executemany(
+        "INSERT INTO messages (session_id, role, tool_name, content, timestamp) VALUES (?, ?, ?, ?, ?)",
+        rows,
+    )
+    con.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    con.commit()
+
+    fts_res = learning_graph.load_reuse_telemetry({"alpha-skill"}, db_path=db_path)
+    # Simulate active FTS rebuild -> forces full-scan fallback
+    con.execute("INSERT INTO state_meta (key, value) VALUES ('fts_rebuild_high_water', '999')")
+    con.commit()
+    con.close()
+
+    full_res = learning_graph.load_reuse_telemetry({"alpha-skill"}, db_path=db_path)
+    assert fts_res == full_res
+    assert fts_res["total_retrievals"] == 2
+    assert fts_res["total_session_uses"] == 2

@@ -187,7 +187,8 @@ def _frame_renderable(payload, *, cols, rows, reveal, color):
             row.append(f"{item['glyph']} ", style=signal_style)
             row.append(str(item["label"]), style=signal_style)
             meta = str(item["meta"])
-            row.append(f"  {meta if len(meta) <= 32 else meta[:29] + '…'}", style=st("grey54"))
+            meta_cap = max(32, inner - 42)
+            row.append(f"  {meta if len(meta) <= meta_cap else meta[:meta_cap - 1] + '…'}", style=st("grey54"))
             parts.append(row)
 
     for line_text in summary:

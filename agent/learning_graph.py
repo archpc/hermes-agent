@@ -4,6 +4,22 @@ Scoped to what a user actually learns over time: non-base, learned/profile
 skills (agent-created or used) plus ``MEMORY.md`` / ``USER.md`` chunks as
 first-class nodes. Skill links come from declared ``related_skills``;
 memory→skill links are derived from lexical overlap.
+
+Semantic boundaries:
+- **Acquisition**: when a skill was created/learned (or first observed).
+- **Retrieval**: raw ``skill_view`` tool loads in ``state.db`` (``retrievalCount``).
+- **Reuse**: deduplicated ``(skill, session)`` pairs in top-level ``state.db``
+  sessions (``reuseSessions``), ordered chronologically by first load per session.
+- **Graph links**: ``related_skills`` and lexical memory↔skill edges are
+  visualization metadata only; they are not used during skill retrieval.
+
+Why efficiency/reliability attribution remains unsupported:
+  Session-level ``state.db`` metrics (``estimated_cost_usd``, token counts,
+  ``api_call_count``, tool errors) cannot be causally attributed to skill reuse:
+  (1) multi-skill sessions share one session-level total across every skill
+  loaded, (2) reuse cohorts shift toward newer/more expensive models and higher
+  prompt-cache hit rates, and (3) within-model stratified analysis showed flat
+  API calls, active time, and error rates across repeated uses.
 """
 
 from __future__ import annotations
@@ -11,7 +27,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter
+import sqlite3
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -215,6 +232,161 @@ def _has_learning_signal(node: SkillNode) -> bool:
     return node.source != "external" and (node.created_by in {"agent", "learn"} or node.use_count > 0)
 
 
+_ATTRIBUTION_NOTE = (
+    "Efficiency and reliability attribution is not shown: state.db records cost, "
+    "tokens, and errors per session rather than per skill window, and within-model "
+    "reuse curves are flat once model-mix and prompt-cache shifts are controlled."
+)
+
+
+def _parse_skill_view_name(content: Any) -> Optional[str]:
+    if not isinstance(content, str):
+        return None
+    s = content.lstrip()
+    if not s.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(obj, dict) or obj.get("success") is not True:
+        return None
+    name = obj.get("name")
+    return str(name).strip() if name else None
+
+
+def load_reuse_telemetry(
+    allowed_skills: Optional[set[str]] = None,
+    *,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Read-only skill retrieval and session-deduplicated reuse telemetry from ``state.db``.
+
+    Never creates or mutates ``state.db`` and performs no background polling.
+    """
+    empty: dict[str, Any] = {
+        "per_skill": {},
+        "total_retrievals": 0,
+        "total_session_uses": 0,
+        "reused_skills": 0,
+        "one_off_skills": 0,
+        "buckets": [],
+        "attribution_note": _ATTRIBUTION_NOTE,
+    }
+    path = db_path or (get_hermes_home() / "state.db")
+    if not path.exists():
+        return empty
+
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return empty
+
+    try:
+        has_tables = {
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+                "AND name IN ('messages', 'sessions', 'messages_fts', 'state_meta')"
+            )
+        }
+        if not {"messages", "sessions"}.issubset(has_tables):
+            return empty
+
+        use_fts = "messages_fts" in has_tables
+        if use_fts and "state_meta" in has_tables:
+            rebuilding = con.execute(
+                "SELECT 1 FROM state_meta WHERE key = 'fts_rebuild_high_water' LIMIT 1"
+            ).fetchone()
+            if rebuilding is not None:
+                use_fts = False
+
+        if use_fts:
+            sql = """
+                SELECT m.session_id, m.timestamp, m.content
+                FROM messages m
+                JOIN sessions s ON s.id = m.session_id
+                WHERE m.id IN (SELECT rowid FROM messages_fts WHERE tool_name MATCH 'skill_view')
+                  AND m.role = 'tool' AND m.tool_name = 'skill_view'
+                  AND s.source != 'subagent'
+            """
+        else:
+            sql = """
+                SELECT m.session_id, m.timestamp, m.content
+                FROM messages m
+                JOIN sessions s ON s.id = m.session_id
+                WHERE m.role = 'tool' AND m.tool_name = 'skill_view'
+                  AND s.source != 'subagent'
+            """
+
+        retrievals_by_skill: Counter[str] = Counter()
+        retrieval_day_counts: Counter[str] = Counter()
+        first_in_session: dict[tuple[str, str], int] = {}
+
+        for session_id, raw_ts, content in con.execute(sql):
+            name = _parse_skill_view_name(content)
+            if not name or (allowed_skills is not None and name not in allowed_skills):
+                continue
+            ts = _to_int_ts(raw_ts)
+            if ts is None:
+                continue
+            retrievals_by_skill[name] += 1
+            day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+            retrieval_day_counts[day] += 1
+            key = (name, str(session_id))
+            if key not in first_in_session or ts < first_in_session[key]:
+                first_in_session[key] = ts
+    except sqlite3.Error:
+        return empty
+    finally:
+        con.close()
+
+    session_ts_by_skill: dict[str, list[int]] = defaultdict(list)
+    day_sessions: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    day_skills: dict[str, set[str]] = defaultdict(set)
+    day_min_ts: dict[str, int] = {}
+
+    for (name, session_id), ts in first_in_session.items():
+        session_ts_by_skill[name].append(ts)
+        day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+        day_sessions[day].add((name, session_id))
+        day_skills[day].add(name)
+        if day not in day_min_ts or ts < day_min_ts[day]:
+            day_min_ts[day] = ts
+
+    per_skill: dict[str, dict[str, Any]] = {}
+    for name, r_count in retrievals_by_skill.items():
+        tss = sorted(session_ts_by_skill.get(name, ()))
+        per_skill[name] = {
+            "retrievals": r_count,
+            "reuse_sessions": len(tss),
+            "first_reuse_at": tss[0] if tss else None,
+            "last_reuse_at": tss[-1] if tss else None,
+        }
+
+    buckets = [
+        {
+            "date": day,
+            "ts": day_min_ts[day],
+            "session_uses": len(day_sessions[day]),
+            "retrievals": retrieval_day_counts[day],
+            "skills": len(day_skills[day]),
+        }
+        for day in sorted(day_sessions)
+    ]
+    reused_skills = sum(1 for v in per_skill.values() if v["reuse_sessions"] >= 2)
+    one_off_skills = sum(1 for v in per_skill.values() if v["reuse_sessions"] == 1)
+    return {
+        "per_skill": per_skill,
+        "total_retrievals": sum(retrievals_by_skill.values()),
+        "total_session_uses": len(first_in_session),
+        "reused_skills": reused_skills,
+        "one_off_skills": one_off_skills,
+        "buckets": buckets,
+        "attribution_note": _ATTRIBUTION_NOTE,
+    }
+
+
 def build_learning_graph() -> dict[str, Any]:
     """Full payload for the desktop learning panel: non-base skills with real
     learning signal (agent-created or used) plus memory chunks as graph nodes."""
@@ -226,6 +398,8 @@ def build_learning_graph() -> dict[str, Any]:
     }
     skill_edges, memory_cards = build_edges(learned_skills), _memory_cards()
     memory_edges = _memory_skill_edges(memory_cards, list(learned_skills.values()))
+    reuse = load_reuse_telemetry(set(learned_skills))
+    per_skill_reuse = reuse["per_skill"]
     clusters = Counter(node.category for node in learned_skills.values())
     if memory_cards:
         clusters["memory"] = len(memory_cards)
@@ -234,6 +408,10 @@ def build_learning_graph() -> dict[str, Any]:
         {
             "id": n.name, "label": n.name, "kind": "skill", "timestamp": n.timestamp, "category": n.category,
             "useCount": n.use_count, "state": n.state, "createdBy": n.created_by, "pinned": n.pinned,
+            "retrievalCount": per_skill_reuse.get(n.name, {}).get("retrievals", 0),
+            "reuseSessions": per_skill_reuse.get(n.name, {}).get("reuse_sessions", 0),
+            "firstReuseAt": per_skill_reuse.get(n.name, {}).get("first_reuse_at"),
+            "lastReuseAt": per_skill_reuse.get(n.name, {}).get("last_reuse_at"),
         }
         for n in learned_skills.values()
     ] + [
@@ -249,8 +427,13 @@ def build_learning_graph() -> dict[str, Any]:
         "edges": [{"source": a, "target": b} for a, b in skill_edges + memory_edges],
         "clusters": [{"category": c, "count": n} for c, n in sorted(clusters.items(), key=lambda kv: -kv[1])],
         "memory": memory_cards,
+        "reuse": {k: v for k, v in reuse.items() if k != "per_skill"},
         "stats": {
             **density_stats(learned_skills, skill_edges),
             "memory_nodes": len(memory_cards), "memory_skill_edges": len(memory_edges), "learned_skills": len(learned_skills),
+            "total_retrievals": reuse["total_retrievals"],
+            "total_session_uses": reuse["total_session_uses"],
+            "reused_skills": reuse["reused_skills"],
+            "one_off_skills": reuse["one_off_skills"],
         },
     }

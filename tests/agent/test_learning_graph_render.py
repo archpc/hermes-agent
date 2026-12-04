@@ -141,3 +141,21 @@ def test_memory_rows_carry_their_card_body_for_fingerprinted_ids():
     rows = [n for bucket in render_frames(payload, cols=80, rows=24, frames=1)["buckets"] for n in bucket["nodes"]]
 
     assert sorted(n["body"] for n in rows) == ["alpha note", "beta note"]
+
+
+def test_build_summary_includes_reuse_when_present_and_omits_when_empty():
+    base = _payload(skills=4, memories=1)
+    assert len(render.build_summary(base)) == 2
+
+    with_reuse = {
+        **base,
+        "reuse": {
+            "total_session_uses": 12,
+            "total_retrievals": 18,
+            "reused_skills": 3,
+            "one_off_skills": 1,
+        },
+    }
+    summary = render.build_summary(with_reuse)
+    assert len(summary) == 3
+    assert "reuse: 12 session uses (18 retrievals) · 3 reused (2+ sessions)" in summary[-1]
