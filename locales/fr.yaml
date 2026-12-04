@@ -3135,6 +3135,12 @@ cli:
       copied_osc52: "Réponse de l'assistant #{index} copiée via OSC 52 (prise en charge du terminal requise)"
       copied: "Réponse de l'assistant #{index} copiée dans le presse-papiers"
       failed: "Échec de la copie dans le presse-papiers : {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Usage : /image <chemin>  ex. /image {example}"
       not_found: "(>_<) Fichier introuvable : {path}"

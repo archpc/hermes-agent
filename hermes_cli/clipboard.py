@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 from hermes_constants import is_wsl as _is_wsl
 
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _TEXT = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL)
 _PS_FLAGS = ("-NoProfile", "-NonInteractive")
+# Base64 so the pipe never decodes through the system ANSI code page (same reason the write path does).
+_PS_READ_SCRIPT = "[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Clipboard -Raw)))"
 _FILE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
 
 
@@ -126,6 +129,96 @@ def write_clipboard_text(text: str) -> bool:
         except (OSError, subprocess.SubprocessError):
             continue
     return False
+
+
+# ── Transcript transport: write, confirm, and never overstate what happened ──
+
+# Practical ceiling for an in-band OSC 52 payload. Terminals and multiplexers cap the sequence
+# (hterm's reference implementation refuses past 100,000 bytes; tmux adds its own), and one
+# oversized sequence can hang the outer terminal's parser. 32 KiB of base64 (24 KiB of text)
+# leaves room for every wrapper.
+OSC52_MAX_BYTES = 32 * 1024
+
+
+class CopyRoute(NamedTuple):
+    """Where a payload went, and whether anything confirmed it arrived.
+
+    ``route``: ``native`` (OS-level clipboard), ``osc52`` (terminal sequence), ``file`` (the
+    caller must write it; nothing reached a clipboard). ``verified`` is True only when the
+    clipboard was read back and matched — OSC 52 has no acknowledgement."""
+    route: str
+    verified: bool
+    detail: str = ""
+
+
+def _read_clipboard_commands() -> list[list[str]]:
+    """argv candidates that print the clipboard to stdout, in platform order."""
+    if sys.platform == "darwin":
+        return [["pbpaste"]]
+    if sys.platform == "win32":
+        exe = _get_ps_exe()
+        return [[exe, *_PS_FLAGS, "-Command", _PS_READ_SCRIPT]] if exe else []
+    commands = []
+    if _is_wsl():
+        commands.append(["powershell.exe", *_PS_FLAGS, "-Command", _PS_READ_SCRIPT])
+    if os.environ.get("WAYLAND_DISPLAY"):
+        commands.append(["wl-paste", "--type", "text"])
+    commands += [["xclip", "-selection", "clipboard", "-out"], ["xsel", "--clipboard", "--output"]]
+    return commands
+
+
+def read_clipboard_text() -> str | None:
+    """The clipboard's text, or None when no backend can report it. Used to confirm a write:
+    an exit code alone says the tool ran, not that the clipboard holds what we sent."""
+    for argv in _read_clipboard_commands():
+        if shutil.which(argv[0]) is None:
+            continue
+        try:
+            result = subprocess.run(argv, timeout=10, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode != 0:
+            continue
+        # PowerShell writes base64 so the pipe never decodes through the ANSI code page.
+        if argv[-1] == _PS_READ_SCRIPT:
+            try:
+                return base64.b64decode(result.stdout.strip()).decode("utf-8", "replace")
+            except (ValueError, TypeError):
+                continue
+        return result.stdout
+    return None
+
+
+def copy_text(text: str, *, write_osc52: Callable[[str], None] | None = None,
+              prefer_osc52: bool = False, max_osc52_bytes: int = OSC52_MAX_BYTES) -> CopyRoute:
+    """Put *text* on the clipboard, reporting the route actually taken.
+
+    Local: native tools first (they carry multi-MB payloads), with the terminal sequence as the
+    fallback. Over SSH: native tools would write the REMOTE clipboard, so OSC 52 goes first.
+    Past the byte cap the caller gets ``file`` and must not claim a copy."""
+    payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    fits_osc52 = write_osc52 is not None and len(payload) <= max_osc52_bytes
+
+    def _osc52() -> CopyRoute:
+        assert write_osc52 is not None
+        try:
+            write_osc52(text)
+        except Exception as e:  # no tty, closed stdout: nothing was sent
+            logger.debug("OSC 52 clipboard write failed: %s", e)
+            return CopyRoute("file", False, f"OSC 52 write failed: {e}")
+        return CopyRoute("osc52", False, "sent as a terminal sequence; the terminal does not confirm it")
+
+    if prefer_osc52:
+        return _osc52() if fits_osc52 else CopyRoute("file", False, "too large for OSC 52")
+    if write_clipboard_text(text):
+        pasted = read_clipboard_text()
+        if pasted is None:
+            return CopyRoute("native", False, "clipboard written; no read-back backend to confirm it")
+        return CopyRoute("native", pasted == text,
+                         "clipboard verified" if pasted == text else "clipboard read-back differs")
+    return _osc52() if fits_osc52 else CopyRoute("file", False, "clipboard unavailable and too large for OSC 52")
+
 
 
 # ── macOS ────────────────────────────────────────────────────────────────

@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "アシスタントの応答 #{index} を OSC 52 でコピーしました（ターミナルの対応が必要です）"
       copied: "アシスタントの応答 #{index} をクリップボードにコピーしました"
       failed: "クリップボードへのコピーに失敗しました: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "使い方: /image <path>  例: /image {example}"
       not_found: "(>_<) ファイルが見つかりません: {path}"

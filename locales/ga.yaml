@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "Cóipeáladh freagra #{index} an chúntóra trí OSC 52 (teastaíonn tacaíocht teirminéil)"
       copied: "Cóipeáladh freagra #{index} an chúntóra chuig an ngearrthaisce"
       failed: "Theip ar chóipeáil chuig an ngearrthaisce: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Úsáid: /image <path>  m.sh. /image {example}"
       not_found: "(>_<) Comhad gan a aimsiú: {path}"

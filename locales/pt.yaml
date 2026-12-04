@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "Resposta do assistente #{index} copiada via OSC 52 (requer suporte do terminal)"
       copied: "Resposta do assistente #{index} copiada para a área de transferência"
       failed: "Falha ao copiar para a área de transferência: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Uso: /image <caminho>  ex.: /image {example}"
       not_found: "(>_<) Arquivo não encontrado: {path}"

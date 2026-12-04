@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "Ответ ассистента №{index} скопирован через OSC 52 (требуется поддержка терминала)"
       copied: "Ответ ассистента №{index} скопирован в буфер обмена"
       failed: "Не удалось скопировать в буфер обмена: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Использование: /image <путь>  например, /image {example}"
       not_found: "(>_<) Файл не найден: {path}"

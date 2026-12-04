@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "تم نسخ رد المساعد #{index} عبر OSC 52 (يتطلب دعم الطرفية)"
       copied: "تم نسخ رد المساعد #{index} إلى الحافظة"
       failed: "فشل النسخ إلى الحافظة: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "الاستخدام: /image <path>  مثال: /image {example}"
       not_found: "(>_<) الملف غير موجود: {path}"

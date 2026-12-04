@@ -15,6 +15,7 @@ import io
 import shlex
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 
 from agent.i18n import t
 
@@ -206,6 +207,9 @@ class CLICommandsSessionToolsMixin:
         """Handle /copy [number] — copy assistant output to clipboard."""
         from cli import _assistant_copy_text
         arg = _command_arg(cmd_original)
+        tokens = arg.split()
+        if tokens and tokens[0] in ("session", "turns"):
+            return self._copy_transcript_command(arg)
         assistant = [m for m in self.conversation_history if m.get("role") == "assistant"]
         if not assistant:
             return _cp(f"  {_t('copy.nothing_yet')}")
@@ -236,6 +240,63 @@ class CLICommandsSessionToolsMixin:
                 _cp(f"  {_t('copy.copied', index=idx + 1)}")
         except Exception as e:
             _cp(f"  {_t('copy.failed', error=e)}")
+
+    def _copy_transcript_command(self, arg: str) -> None:
+        """Handle ``/copy session`` and ``/copy turns``: render, transport, then say exactly what happened.
+
+        The payload comes from the session store (compaction lineage included), never from the in-memory
+        history, unless the store has no row for this session yet."""
+        from hermes_cli.session_copy import CopyError, parse_copy_args, render_copy
+
+        try:
+            opts = parse_copy_args(arg)
+            payload = render_copy(getattr(self, "_session_db", None), self.session_id, opts,
+                                  history=self.conversation_history)
+        except CopyError as e:
+            return _cp(*[f"  {line}" for line in str(e).splitlines()])
+        note = _copy_scope_note(payload.stats)
+        size = _human_size(len(payload.text.encode("utf-8")))
+        if opts.to_file:
+            path = self._write_copy_file(payload, opts.file_path)
+            if path:
+                _cp(f"  {_t('copy.transcript_written', messages=payload.stats['messages'], turns=payload.stats['turns'], size=size, path=path, extra=note)}")
+            return
+
+        from hermes_cli.clipboard import copy_text, is_remote_shell_session
+        # OSC 52 reaches the terminal the user is looking at; native tools over SSH write the remote box.
+        route = copy_text(payload.text, write_osc52=self._write_osc52_clipboard,
+                          prefer_osc52=is_remote_shell_session())
+        fields = dict(messages=payload.stats["messages"], turns=payload.stats["turns"], size=size, extra=note)
+        if route.route == "file":
+            path = self._write_copy_file(payload, opts.file_path)
+            if path:
+                _cp(f"  {_t('copy.transcript_file', detail=route.detail, path=path, **fields)}")
+            return
+        key = "copy.transcript_copied" if route.verified else (
+            "copy.transcript_osc52" if route.route == "osc52" else "copy.transcript_unconfirmed")
+        _cp(f"  {_t(key, detail=route.detail, **fields)}")
+
+    def _write_copy_file(self, payload, explicit: str | None) -> str | None:
+        """Write a rendered transcript (``--file``, or the fallback when the clipboard cannot take it)."""
+        from cli import datetime
+        from hermes_constants import get_hermes_home
+
+        extension = {"md": "md", "text": "txt", "json": "json"}.get(payload.fmt, "txt")
+        if explicit:
+            path = Path(explicit).expanduser()
+            if not path.is_absolute():
+                path = Path.cwd() / path
+        else:
+            safe_id = "".join(ch for ch in payload.session_id if ch.isalnum() or ch in "-_") or "session"
+            saved_dir = get_hermes_home() / "sessions" / "saved"
+            path = saved_dir / f"hermes_copy_{safe_id}_{datetime.now():%Y%m%d_%H%M%S}.{extension}"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(payload.text, encoding="utf-8")
+        except OSError as e:
+            _cp(f"  {_t('copy.write_failed', path=path, error=e)}")
+            return None
+        return str(path)
 
     def _handle_image_command(self, cmd_original: str):
         """Handle /image <path> — attach a local image file for the next prompt."""
@@ -398,6 +459,27 @@ def _command_arg(cmd: str, *, lower: bool = False) -> str:
     parts = (cmd or "").strip().split(None, 1)
     arg = parts[1].strip() if len(parts) > 1 else ""
     return arg.lower() if lower else arg
+
+
+def _human_size(size: int) -> str:
+    """A payload size a user can compare against a clipboard: 842 B, 12.4 KB, 3.9 MB."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _copy_scope_note(stats: dict) -> str:
+    """The parts of the transcript that change how much of the session the reader is looking at."""
+    notes = []
+    if stats.get("segments", 1) > 1:
+        notes.append(f"{stats['segments']} segments")
+    if stats.get("compacted"):
+        notes.append(f"{stats['compacted']} compacted")
+    if stats.get("filtered"):
+        notes.append(f"{stats['filtered']} filtered out")
+    return (", " + ", ".join(notes)) if notes else ""
 
 
 def _shlex_args(cmd: str) -> list:

@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "Asistan yanıtı #{index} OSC 52 ile kopyalandı (terminal desteği gerekir)"
       copied: "Asistan yanıtı #{index} panoya kopyalandı"
       failed: "Panoya kopyalama başarısız oldu: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Kullanım: /image <yol>  örn. /image {example}"
       not_found: "(>_<) Dosya bulunamadı: {path}"

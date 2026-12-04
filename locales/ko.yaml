@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "OSC 52로 어시스턴트 응답 #{index}을(를) 복사했어요 (터미널 지원 필요)"
       copied: "어시스턴트 응답 #{index}을(를) 클립보드에 복사했어요"
       failed: "클립보드 복사 실패: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "사용법: /image <경로>  예: /image {example}"
       not_found: "(>_<) 파일을 찾을 수 없어요: {path}"

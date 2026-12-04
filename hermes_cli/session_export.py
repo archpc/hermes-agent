@@ -15,10 +15,10 @@ from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Tuple
 from hermes_cli.timefmt import coerce_epoch
 
 
-ExportFormat = Literal["jsonl", "markdown"]
+ExportFormat = Literal["jsonl", "markdown", "text"]
 ExportOnly = Literal["user-prompts"]
 
-_EXPORT_FORMATS = {"jsonl": "jsonl", "markdown": "markdown", "md": "markdown"}
+_EXPORT_FORMATS = {"jsonl": "jsonl", "markdown": "markdown", "md": "markdown", "text": "text"}
 _ONLY_ALIASES = {"user", "prompts", "user-prompts", "user_prompts"}
 
 
@@ -53,9 +53,12 @@ def render_sessions_export(sessions: Iterable[dict[str, Any]], *, fmt: str = "js
         rows = iter_user_prompt_records(session_list) if prompts_only else session_list
         lines = [json.dumps(row, ensure_ascii=False) for row in rows]
         return ("\n".join(lines) + "\n") if lines else ""
+    plain = export_format == "text"
     # One session → its own H1 with body at H2; several → a shared H1, each session H2/H3.
     if prompts_only:
-        multi_title, append_body = "User prompts export", _append_prompt_records
+        multi_title = "User prompts export"
+        append_body = (lambda lines, session, *, heading_level, style:
+                       _append_prompt_records(lines, session, heading_level=heading_level))
         headings = (lambda s: f"User prompts for session {_heading_text(_session_id(s))}",
                     lambda s: f"Session {_heading_text(_session_id(s))}")
     else:
@@ -64,11 +67,14 @@ def render_sessions_export(sessions: Iterable[dict[str, Any]], *, fmt: str = "js
     lines: list[str] = []
     single = len(session_list) == 1
     if not single:
-        lines += [f"# {multi_title}", ""]
+        lines += [f"# {multi_title}", ""] if not plain else [multi_title, ""]
     for session in session_list:
         level = 1 if single else 2
-        lines += [f"{'#' * level} {headings[level - 1](session)}", *_session_metadata_lines(session), ""]
-        append_body(lines, session, heading_level=level + 1)
+        if plain:
+            lines += [_heading_text(headings[level - 1](session)), *_session_text_metadata_lines(session), ""]
+        else:
+            lines += [f"{'#' * level} {headings[level - 1](session)}", *_session_metadata_lines(session), ""]
+        append_body(lines, session, heading_level=level + 1, style="text" if plain else "markdown")
     if prompts_only and not session_list:
         lines += ["_No user prompts found._", ""]
     while lines and lines[-1] == "":
@@ -117,33 +123,66 @@ def _append_prompt_records(lines: list[str], session: dict[str, Any], *, heading
         lines += [str(prompt.get("text") or ""), ""]
 
 
-def _append_session_messages(lines: list[str], session: dict[str, Any], *, heading_level: int) -> None:
+def _append_session_messages(lines: list[str], session: dict[str, Any], *, heading_level: int,
+                             style: str = "markdown") -> None:
     marker = "#" * heading_level
     visible_messages = [message for message in _messages(session) if message.get("role") != "system"]
     if not visible_messages:
         lines += ["_No messages found._", ""]
         return
+    emit = _emit_text_message if style == "text" else _emit_markdown_message
     for message in visible_messages:
-        role = str(message.get("role") or "unknown")
-        timestamp = _format_timestamp(message.get("timestamp"), _session_id(session))
-        suffix = f" - {timestamp}" if timestamp else ""
-        text = _message_text(message.get("content"))
-        if role == "tool":
-            tool_name = str(message.get("tool_name") or message.get("name") or "tool")
-            lines += [
-                f"{marker} Tool: {_heading_text(tool_name)}{suffix}", "",
-                f"<details><summary>{html_escape(tool_name)}</summary>", "",
-                _fenced_text(text), "", "</details>", "",
-            ]
-        else:
-            label = {"user": "User", "assistant": "Assistant"}.get(role, role.title())
-            lines += [f"{marker} {label}{suffix}", ""]
-            if text:
-                lines += [text, ""]
-            # The call is content in its own right: without it the transcript shows a tool result
-            # nobody can attribute to a command.
-            if calls := _tool_calls_block(message):
-                lines += ["**Tool calls**", "", _fenced_text(calls, language="json"), ""]
+        emit(lines, session, message, marker)
+
+
+def _role_and_stamp(session: dict[str, Any], message: dict[str, Any]) -> tuple[str, str]:
+    role = str(message.get("role") or "unknown")
+    timestamp = _format_timestamp(message.get("timestamp"), _session_id(session))
+    return role, (f" - {timestamp}" if timestamp else "")
+
+
+def _emit_markdown_message(lines: list[str], session: dict[str, Any], message: dict[str, Any],
+                           marker: str) -> None:
+    role, suffix = _role_and_stamp(session, message)
+    text = _message_text(message.get("content"))
+    if role == "tool":
+        tool_name = str(message.get("tool_name") or message.get("name") or "tool")
+        lines += [
+            f"{marker} Tool: {_heading_text(tool_name)}{suffix}", "",
+            f"<details><summary>{html_escape(tool_name)}</summary>", "",
+            _fenced_text(text), "", "</details>", "",
+        ]
+        return
+    label = {"user": "User", "assistant": "Assistant"}.get(role, role.title())
+    lines += [f"{marker} {label}{suffix}", ""]
+    if text:
+        lines += [text, ""]
+    # The call is content in its own right: without it the transcript shows a tool result
+    # nobody can attribute to a command.
+    if calls := _tool_calls_block(message):
+        lines += ["**Tool calls**", "", _fenced_text(calls, language="json"), ""]
+
+
+def _emit_text_message(lines: list[str], session: dict[str, Any], message: dict[str, Any],
+                       marker: str) -> None:
+    """Plain-text block: no fences, no HTML, safe to paste into any editor."""
+    role, suffix = _role_and_stamp(session, message)
+    text = _message_text(message.get("content"))
+    if role == "tool":
+        tool_name = str(message.get("tool_name") or message.get("name") or "tool")
+        lines += [f"--- Tool: {_heading_text(tool_name)}{suffix}", ""]
+    else:
+        label = {"user": "User", "assistant": "Assistant"}.get(role, role.title())
+        lines += [f"--- {label}{suffix}", ""]
+    if text:
+        lines += [text, ""]
+    if role != "tool" and (calls := _tool_calls_block(message)):
+        lines += ["Tool calls:", *(_indent(line, "  ") for line in calls.splitlines()), ""]
+
+
+def _indent(text: str, prefix: str) -> str:
+    return prefix + text if text else text
+
 
 
 def _tool_calls_block(message: dict[str, Any]) -> str:
@@ -202,6 +241,23 @@ def _session_metadata_lines(session: dict[str, Any]) -> list[str]:
         lines.append(f"- Messages: {message_count}")
     if (lineage := session.get("lineage_session_ids")) and len(lineage) > 1:
         lines.append(f"- Compression lineage: {' → '.join(f'`{sid}`' for sid in lineage)}")
+    return lines
+
+
+def _session_text_metadata_lines(session: dict[str, Any]) -> list[str]:
+    """The plain-text twin of :func:`_session_metadata_lines`: no backticks, no list markers."""
+    lines = [f"Session ID: {_session_id(session)}"]
+    for key, label in (("source", "Source"), ("model", "Model")):
+        if session.get(key):
+            lines.append(f"{label}: {session[key]}")
+    if title := session.get("title"):
+        lines.append(f"Title: {' '.join(str(title).splitlines()).strip()}")
+    if started := _format_timestamp(session.get("started_at"), _session_id(session)):
+        lines.append(f"Started: {started}")
+    if (message_count := session.get("message_count")) is not None:
+        lines.append(f"Messages: {message_count}")
+    if (lineage := session.get("lineage_session_ids")) and len(lineage) > 1:
+        lines.append(f"Compression lineage: {' -> '.join(lineage)}")
     return lines
 
 

@@ -2850,6 +2850,12 @@ cli:
       copied_osc52: "已通过 OSC 52 复制助手回复 #{index}（需要终端支持）"
       copied: "已将助手回复 #{index} 复制到剪贴板"
       failed: "复制到剪贴板失败：{error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "用法：/image <路径>  例如 /image {example}"
       not_found: "(>_<) 文件不存在：{path}"

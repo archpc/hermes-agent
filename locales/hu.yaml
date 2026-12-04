@@ -2867,6 +2867,12 @@ cli:
       copied_osc52: "A(z) #{index}. asszisztensválasz kimásolva OSC 52-vel (terminál-támogatás szükséges)"
       copied: "A(z) #{index}. asszisztensválasz a vágólapra másolva"
       failed: "A vágólapra másolás nem sikerült: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Használat: /image <útvonal>  pl. /image {example}"
       not_found: "(>_<) A fájl nem található: {path}"

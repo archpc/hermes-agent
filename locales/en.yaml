@@ -1768,7 +1768,7 @@ slash:
   platform:
     description: "Pause, resume, or list a failing gateway platform"
   copy:
-    description: "Copy the last assistant response to clipboard"
+    description: "Copy the last assistant response, or the whole session, to the clipboard"
   paste:
     description: "Attach clipboard image from your clipboard"
   image:
@@ -2950,6 +2950,12 @@ cli:
       copied_osc52: "Copied assistant response #{index} via OSC 52 (terminal support required)"
       copied: "Copied assistant response #{index} to clipboard"
       failed: "Clipboard copy failed: {error}"
+      transcript_copied: "Copied {messages} messages, {turns} turns ({size}) — {detail}{extra}"
+      transcript_unconfirmed: "Wrote {messages} messages, {turns} turns ({size}) to the clipboard, but delivery is unconfirmed — {detail}{extra}"
+      transcript_osc52: "Sent {messages} messages, {turns} turns ({size}) via OSC 52 — the terminal does not acknowledge delivery{extra}"
+      transcript_written: "Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      transcript_file: "Not copied ({detail}). Wrote {messages} messages, {turns} turns ({size}) to {path}{extra}"
+      write_failed: "Could not write {path}: {error}"
     image:
       usage: "Usage: /image <path>  e.g. /image {example}"
       not_found: "(>_<) File not found: {path}"
