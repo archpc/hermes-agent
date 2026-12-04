@@ -1823,13 +1823,13 @@ def dispatch_once(
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
-    """Run one dispatcher tick under the board's single-writer lock.
+    """Dispatch on an open file-backed Kanban connection for the selected board.
 
-    Wraps :func:`_dispatch_once_locked` in the non-blocking :func:`_dispatch_tick_lock`
-    so two dispatchers on one ``kanban.db`` never race a write tick on WAL
-    frames. The loser returns an empty ``DispatchResult`` with
-    ``skipped_locked=True`` and writes nothing; the lock is keyed on the
-    resolved DB path so unrelated boards tick in parallel.
+    Resolve the board in the caller's current scope. Reject a different or
+    unidentifiable database with ``ValueError`` before locking, writing, spawning,
+    or notifying plugins. Board resolution errors propagate; no unguarded retry.
+    Lock contention returns ``skipped_locked=True`` without a write tick. The tick
+    observer runs outside the lock, including after a contended tick.
     """
     def _locked_tick() -> DispatchResult:
         return _dispatch_once_locked(
@@ -1847,13 +1847,10 @@ def dispatch_once(
             reconcile_orphans=reconcile_orphans,
         )
 
-    try:
-        db_path = _kb.kanban_db_path(board=board)
-    except Exception:
-        # Must not lose the tick — fall through to an unguarded dispatch.
-        result = _locked_tick()
-        _kb._fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
-        return result
+    db_path = _kb.kanban_db_path(board=board).resolve()
+    main_file = _kbc._main_db_file(conn)
+    if main_file is None or Path(main_file).resolve() != db_path:
+        raise ValueError("Dispatch connection does not match the selected board database")
     with _kbc._dispatch_tick_lock(db_path) as held:
         if not held:
             result = DispatchResult(skipped_locked=True)

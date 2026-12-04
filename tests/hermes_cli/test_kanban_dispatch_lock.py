@@ -47,6 +47,7 @@ def test_held_lock_skips_the_tick_without_writes(conn):
     must NOT invoke spawn_fn (no DB writes happen on a skipped tick)."""
     kb.create_task(conn, title="t", assignee="w")
     db_path = kb.kanban_db_path(board="default")
+    before = conn.total_changes
 
     spawn_calls: list = []
 
@@ -62,6 +63,36 @@ def test_held_lock_skips_the_tick_without_writes(conn):
     assert result.skipped_locked is True
     assert result.spawned == []
     assert spawn_calls == [], "spawn_fn must not run while the tick is locked out"
+    assert conn.total_changes == before
+
+
+def test_dispatch_rejects_mismatched_board_without_side_effects(conn, all_assignees_spawnable):
+    """Reject cross-board routing before creating a lock or writing a task."""
+    db_path = kb.kanban_db_path(board="another-board")
+    task = kb.create_task(conn, title="t", assignee="w")
+    before = conn.total_changes
+    calls = []
+
+    def spawn(task, workspace_path, board=None):
+        calls.append(task.id)
+        return 999999
+
+    with pytest.raises(ValueError, match="does not match the selected board"):
+        kbd.dispatch_once(conn, board="another-board", spawn_fn=spawn)
+    assert not db_path.with_name("kanban.db.dispatch.lock").exists()
+    assert calls == []
+    assert conn.total_changes == before
+
+    result = kbd.dispatch_once(conn, board="default", spawn_fn=spawn)
+    assert not result.skipped_locked
+    assert calls == [task]
+
+
+def test_dispatch_rejects_invalid_board_before_writing(conn):
+    before = conn.total_changes
+    with pytest.raises(ValueError):
+        kbd.dispatch_once(conn, board="not/a/board", dry_run=True)
+    assert conn.total_changes == before
 
 
 
