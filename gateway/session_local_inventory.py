@@ -41,6 +41,21 @@ def _grouped(tools):
     return grouped
 
 
+def _catalog_tools(enabled, disabled, platform=None):
+    """Pre-assembly tool definitions matching ``/tools`` (not collapsed behind tool_search)."""
+    from tools import schemas as tool_schemas
+    from tools.toolsets import session_platform_tool_drops
+    try:
+        tools = tool_schemas.get_tool_definitions(
+            enabled_toolsets=enabled, disabled_toolsets=disabled,
+            quiet_mode=True, skip_tool_search_assembly=True)
+    except TypeError:
+        tools = tool_schemas.get_tool_definitions(
+            enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=True)
+    drops = set(session_platform_tool_drops(platform)) if platform else set()
+    return [tool for tool in tools or [] if tool["function"]["name"] not in drops]
+
+
 def _policy_tools(policy, config):
     """The tool list the session's next agent build loads (``agent/agent_init.py`` tool snapshot):
     the policy's toolsets minus the configured, platform-gated and one-shot disabled ones."""
@@ -53,7 +68,7 @@ def _policy_tools(policy, config):
         oneshot=policy.source == "oneshot")
     tools = tool_schemas.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=True)
     drops = set(session_platform_tool_drops(policy.platform))
-    return enabled, [tool for tool in tools or [] if tool["function"]["name"] not in drops]
+    return enabled, disabled, [tool for tool in tools or [] if tool["function"]["name"] not in drops]
 
 
 def _project(cwd):
@@ -150,13 +165,22 @@ def session_inventory(authority, policy, agent, cwd):
             if compressor is not None and getattr(compressor, "context_length", None):
                 info["context_length"] = compressor.context_length
             enabled = list(getattr(agent, "enabled_toolsets", None) or [])
+            disabled = getattr(agent, "disabled_toolsets", None)
+            if enabled or policy is not None:
+                with contextlib.suppress(Exception):
+                    catalog = _catalog_tools(
+                        enabled or None, disabled, policy.platform if policy is not None else None)
+                    info["catalog_tool_count"] = len({t["function"]["name"] for t in catalog})
         else:
             info["provider"] = str((config.get("model") or {}).get("provider") or "")
             enabled = []
             if policy is not None:
                 try:
-                    enabled, tools = _policy_tools(policy, config)
+                    enabled, disabled, tools = _policy_tools(policy, config)
                     info["tools"] = _grouped(tools)
+                    with contextlib.suppress(Exception):
+                        catalog = _catalog_tools(enabled, disabled, policy.platform)
+                        info["catalog_tool_count"] = len({t["function"]["name"] for t in catalog})
                 except Exception:  # health: allow BLE001 -- main's suppress: the banner shows no tools, not an error
                     logger.warning("session inventory: tool snapshot failed", exc_info=True)
         info["enabled_toolsets"] = sorted(enabled)

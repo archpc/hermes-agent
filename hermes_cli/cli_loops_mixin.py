@@ -140,7 +140,8 @@ class CLILoopsMixin:
             self._show_gateway_banner(build_welcome_banner, plan.inventory, plan.banner_kw)
         else:
             tools = get_tool_definitions(enabled_toolsets=self.enabled_toolsets,
-                                         disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
+                                         disabled_toolsets=self.disabled_toolsets, quiet_mode=True,
+                                         skip_tool_search_assembly=True)
             build_welcome_banner(tools=tools, **plan.banner_kw)
         _cprint(_fresh_start())
         self._print_random_tip()

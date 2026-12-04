@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +15,52 @@ from utils import is_truthy_value
 _LIST_WORDS = {"list", "ls", "browse"}
 _SEARCH_WORDS = {"search", "find"}
 SUBAGENT_SOURCE = "subagent"
+
+
+def welcome_resume_hint(db, cwd, current_id, *, now=None):
+    """At most one recent, ended, named CLI session in this exact directory."""
+    if db is None or not cwd:
+        return None
+    cutoff = (time.time() if now is None else now) - 7 * 86400
+    from hermes_cli.kanban_resume_guard import kanban_resume_refusal
+    from storage_limits import resolved_max_resume_messages
+    try:
+        rows = db.list_sessions_rich(source="cli", cwd_prefix=cwd, min_message_count=1,
+                                    compact_rows=True, project_compression_tips=False, limit=8)
+        for row in rows:
+            if row.get("cwd") != cwd or (row.get("ended_at") or 0) < max(1, cutoff):
+                continue
+            session_id = row.get("id", "")
+            title = row.get("title") or ""
+            if not title.strip() or session_id == current_id:
+                continue
+            # A full id avoids title/prefix ambiguity and shell or slash parsing surprises.
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id) or session_id.isdigit():
+                continue
+            store = getattr(db, "persistence", None)
+            if store is None:
+                continue
+            # CLI history stamps the shell cwd, not the selected worktree. A bound
+            # session must agree with both before we advertise it in the shell cwd.
+            from persistence.core.errors import PersistenceError
+            try:
+                receipt = store.bindings.receipt(session_id)
+            except (PersistenceError, AttributeError):
+                receipt = None
+            if receipt is not None:
+                from gateway.session_policy import restore_policy
+                if os.path.normcase(restore_policy(receipt.policy).cwd) != os.path.normcase(cwd):
+                    continue
+            if store.lineage.tip(session_id) != session_id:
+                continue
+            if kanban_resume_refusal(db, session_id, persistence=store):
+                continue
+            store.messages.assert_resume_safe(session_id, max_messages=resolved_max_resume_messages())
+            return title, session_id
+    except Exception:
+        # Optional affordance: do not take down startup or imply a target is resumable.
+        return None
+    return None
 
 
 def show_subagent_sessions(hermes_home: str | Path) -> bool:

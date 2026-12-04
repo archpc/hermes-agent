@@ -117,7 +117,8 @@ def banner_plan(cli, console) -> BannerPlan:
     return BannerPlan(store, inventory, ctx_len, dict(
         console=console, model=cli.model, cwd=os.getenv("TERMINAL_CWD", os.getcwd()),
         enabled_toolsets=cli.enabled_toolsets, session_id=cli.session_id, context_length=ctx_len,
-        provider=cli.provider, context_marker=agent_context_marker(agent) if agent is not None else ""))
+        provider=cli.provider, reasoning_config=getattr(cli, "reasoning_config", None),
+        context_marker=agent_context_marker(agent) if agent is not None else ""))
 
 
 def _stats_view(
@@ -401,8 +402,11 @@ class CLIInfoMixin:
         build_welcome_banner(
             tools=inventory["tools"], get_toolset_for_tool=inventory["get_toolset_for_tool"],
             availability=inventory["availability"], skills_by_category=inventory["skills_by_category"],
+            mcp_status=inventory.get("mcp_status"),
+            catalog_tool_count=inventory.get("catalog_tool_count"),
             **{**banner_kw, "cwd": inventory["cwd"] or banner_kw["cwd"],
                "context_length": inventory["context_length"] or banner_kw["context_length"],
+               "enabled_toolsets": inventory.get("enabled_toolsets", banner_kw["enabled_toolsets"]),
                "session_id": session_label(self.session_id)})
 
     def _print_gateway_tool_warnings(self, lines):
@@ -416,7 +420,7 @@ class CLIInfoMixin:
     def show_banner(self):
         """Display the welcome banner in Claude Code style."""
         from cli import _build_compact_banner, get_tool_definitions, logger
-        from hermes_cli.banner import build_welcome_banner
+        from hermes_cli.banner import DISCOVERY_SHORTCUTS, build_welcome_banner
         self.console.clear()
         store, gateway_inventory, ctx_len, banner_kw = banner_plan(self, self.console)
         on_gateway = store is not None  # its tools come from the gateway: never enumerated here
@@ -425,6 +429,7 @@ class CLIInfoMixin:
         if banner_kw is None:
             self._console_print(_build_compact_banner())
             self._show_status()
+            self._console_print(f"  {DISCOVERY_SHORTCUTS}")
         else:
             # Warm-launch fast path: replay last launch's tool panel when the snapshot fingerprint
             # (config.yaml + .env + checkout rev + toolsets) is unchanged, skipping the ~0.5-0.9s
@@ -454,7 +459,8 @@ class CLIInfoMixin:
                         from tools.schemas import get_toolset_for_tool
                         tools = get_tool_definitions(
                             enabled_toolsets=self.enabled_toolsets,
-                            disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
+                            disabled_toolsets=self.disabled_toolsets, quiet_mode=True,
+                            skip_tool_search_assembly=True)
                         availability = compute_toolset_availability(self.enabled_toolsets)
                         tmap = _toolset_map(tools, availability, get_toolset_for_tool)
                         save_banner_snapshot(tools, self.enabled_toolsets, availability, tmap)
@@ -468,7 +474,8 @@ class CLIInfoMixin:
                 # Cold path: compute live, then persist the snapshot for the next launch.
                 from tools.schemas import get_toolset_for_tool
                 tools = get_tool_definitions(enabled_toolsets=self.enabled_toolsets,
-                                             disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
+                                             disabled_toolsets=self.disabled_toolsets, quiet_mode=True,
+                                             skip_tool_search_assembly=True)
                 availability = compute_toolset_availability(self.enabled_toolsets)
                 build_welcome_banner(tools=tools, availability=availability, **banner_kw)
                 try:
@@ -947,6 +954,29 @@ class CLIInfoMixin:
         """Show status of the gateway and connected messaging platforms."""
         from hermes_cli.cli_info_lines import platforms_lines
         print("\n".join(platforms_lines()))
+
+    def _print_welcome_resume_hint(self) -> bool:
+        if getattr(self, "_resumed", False):
+            return False
+        try:
+            from hermes_cli.session_listing import welcome_resume_hint
+            from hermes_cli.gateway_session_store import _launch_cwd
+            from rich.cells import cell_len, set_cell_size
+            cwd = _launch_cwd()
+            if hint := welcome_resume_hint(self._session_db, cwd, self.session_id):
+                title, session_id = hint
+                title = " ".join("".join(c if c.isprintable() else " " for c in title).split())
+                prefix, suffix = "  Resume ", f" · /resume {session_id}"
+                budget = shutil.get_terminal_size().columns - cell_len(prefix + suffix)
+                if budget < 4 or not title:
+                    return False
+                if cell_len(title) > budget:
+                    title = set_cell_size(title, budget - 1).rstrip() + "…"
+                self._console_print(prefix + title + suffix, markup=False, highlight=False)
+                return True
+        except Exception:
+            return False
+        return False
 
     def _print_random_tip(self) -> None:
         """Best-effort discovery tip (startup + /clear); never raises."""

@@ -436,10 +436,11 @@ class GatewaySessionStore:
         return {
             "tools": [{"type": "function", "function": {"name": name}} for names in grouped.values()
                       for name in names or []],
+            "catalog_tool_count": info.get("catalog_tool_count"),
             "get_toolset_for_tool": toolset_of.get,
             "availability": availability,
             "skills_by_category": info.get("skills") or {},
-            "mcp_status": list(info.get("mcp_servers") or []),
+            "mcp_status": list(info["mcp_servers"]) if info.get("mcp_servers") else None,
             "enabled_toolsets": info.get("enabled_toolsets"),
             "context_length": info.get("context_length"),
             "cwd": info.get("cwd"),

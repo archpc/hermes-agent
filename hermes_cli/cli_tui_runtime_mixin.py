@@ -389,7 +389,7 @@ class CLITuiRuntimeMixin:
             from hermes_cli.skin_engine import get_active_skin
             _tip_color = get_active_skin().get_color("banner_dim", "#B8860B")
             self._console_print(f"[dim {_tip_color}]{t('cli.tip_line', tip=t('cli.tui.vscode_images_hint'))}[/]")
-        else:
+        elif not self._print_welcome_resume_hint():
             self._print_random_tip()
 
         self._tui_startup_background_maintenance()
