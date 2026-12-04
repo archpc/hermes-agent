@@ -4204,6 +4204,13 @@ def _housekeeping_checkpoint_prune() -> None:
     auto_prune_from_config()
 
 
+def _housekeeping_install_state_gc() -> None:
+    """Periodic orphan + idle (7d) PM install state cleanup, gated by a 24h marker."""
+    from pm.environments import installs_root
+    from pm.install_states import run_install_state_gc
+    run_install_state_gc(installs_root())
+
+
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its matching live adapters. A credential-less satellite
     profile (no bot of its own) drains through the primary's adapters routed by its own profile routes."""
@@ -4278,7 +4285,8 @@ def _start_gateway_housekeeping(
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
-        (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune)]
+        (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune),
+        (60, "Install state GC", _housekeeping_install_state_gc)]
 
     # Between ticks the queue file is watched so a worker's send goes out when it is queued,
     # not up to ``interval`` later (#117307); the tick's drain above remains the fallback.

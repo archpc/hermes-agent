@@ -4,7 +4,7 @@ from __future__ import annotations
 import atexit
 import base64
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import hashlib
 import json
 import logging
@@ -21,6 +21,8 @@ from pm.environments import dependency_home_root, install_state_dir, runtime_fac
 from pm.filesystem import (
     durable_write_bytes as _atomic_bytes,
     file_digest as _digest,
+    install_state_dir_for_path,
+    install_state_lock,
     lock_fd as _lock,
     long_root,
     moved_lock,
@@ -47,11 +49,19 @@ def runtime_lock(project: Path, *, timeout: float | None = INSTALL_LOCK_TIMEOUT_
     built for another Python), writers that cannot be skipped pass ``timeout=None`` — an install
     the user asked for is theirs to wait on.
     """
-    old, new = install_lock_paths(install_state_dir(project))
-    with moved_lock(old, new, timeout=timeout) as held:
-        if not held:
+    state = install_state_dir(project)
+    old, new = install_lock_paths(state)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with install_state_lock(state, timeout=timeout, exclusive=False) as state_held:
+        if not state_held:
             LOG.warning("dependency lock still held after %ss; continuing without it (%s)", timeout, new)
-        yield held
+            yield False
+            return
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        with moved_lock(old, new, timeout=remaining) as held:
+            if not held:
+                LOG.warning("dependency lock still held after %ss; continuing without it (%s)", timeout, new)
+            yield held
 
 
 def install_lock_paths(state: Path) -> tuple[Path, Path]:
@@ -164,26 +174,34 @@ def lease_dirs(generation: Path) -> list[Path]:
 
 def lease_directory(generation: Path) -> Callable[[], None]:
     """Pin a lease-managed generation directory for this process's lifetime."""
-    if not (generation / ".lease-managed").is_file():
-        return lambda: None  # Generations produced before leases stay conservatively retained.
-    leases = lease_dirs(generation)[0]
-    leases.mkdir(parents=True, exist_ok=True)
-    _prune_unlocked_leases(leases)
-    while True:
-        lease = leases / uuid.uuid4().hex
-        fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        try:
-            _lock(fd, wait=True)
-        except BaseException:
+    state = install_state_dir_for_path(generation)
+    lock_ctx = (
+        install_state_lock(state, timeout=INSTALL_LOCK_TIMEOUT_SECONDS, exclusive=False)
+        if state is not None else nullcontext(True)
+    )
+    with lock_ctx as state_held:
+        if not state_held:
+            raise RuntimeError(f"install state lock busy while leasing {generation}")
+        if not (generation / ".lease-managed").is_file():
+            return lambda: None  # Generations produced before leases stay conservatively retained.
+        leases = lease_dirs(generation)[0]
+        leases.mkdir(parents=True, exist_ok=True)
+        _prune_unlocked_leases(leases)
+        while True:
+            lease = leases / uuid.uuid4().hex
+            fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                _lock(fd, wait=True)
+            except BaseException:
+                os.close(fd)
+                raise
+            # Create and flock are two syscalls; a peer's prune (pm workers and launch run outside
+            # ``runtime_lock``) can lock-and-unlink the file in between, and we would then hold an
+            # unlinked inode invisible to every collector. The pruner only unlinks while holding the
+            # lock, so once we hold it the path is either still ours or already gone for good.
+            if lease.exists():
+                break
             os.close(fd)
-            raise
-        # Create and flock are two syscalls; a peer's prune (pm workers and launch run outside
-        # ``runtime_lock``) can lock-and-unlink the file in between, and we would then hold an
-        # unlinked inode invisible to every collector. The pruner only unlinks while holding the
-        # lock, so once we hold it the path is either still ours or already gone for good.
-        if lease.exists():
-            break
-        os.close(fd)
 
     def release() -> None:
         atexit.unregister(release)

@@ -126,10 +126,20 @@ def _validate(python: Path, env: dict[str, str]) -> str:
 @contextmanager
 def _prepare_lock(root: Path, *, timeout: float | None):
     """Serialize staging and collection of *root*'s generations; yields whether the lock is held."""
-    from pm.filesystem import moved_lock
+    from contextlib import nullcontext
+    import time
+    from pm.filesystem import install_state_dir_for_path, install_state_lock, moved_lock
 
-    with moved_lock(root / ".prepare.lock", root.parent / "locks" / "prepare.lock", timeout=timeout) as held:
-        yield held
+    state = install_state_dir_for_path(root)
+    state_ctx = install_state_lock(state, timeout=timeout, exclusive=False) if state is not None else nullcontext(True)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with state_ctx as state_held:
+        if not state_held:
+            yield False
+            return
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        with moved_lock(root / ".prepare.lock", root.parent / "locks" / "prepare.lock", timeout=remaining) as held:
+            yield held
 
 
 # Generations this process resolved for a child. The lease is taken under

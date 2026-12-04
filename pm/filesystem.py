@@ -15,6 +15,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 _LOCK_POLL_SECONDS = 0.05
@@ -66,7 +67,7 @@ def native(path: str | os.PathLike[str]) -> str:
     return text.removeprefix(_VERBATIM)
 
 
-def lock_fd(fd: int, *, wait: bool, timeout: float | None = None) -> bool:
+def lock_fd(fd: int, *, wait: bool, timeout: float | None = None, shared: bool = False) -> bool:
     """Take the byte lock; ``timeout`` bounds the retry loop (None waits forever, 0 tries once)."""
     deadline = None if timeout is None else time.monotonic() + timeout
     if os.name == "nt":
@@ -84,9 +85,10 @@ def lock_fd(fd: int, *, wait: bool, timeout: float | None = None) -> bool:
             time.sleep(_LOCK_POLL_SECONDS)
     else:
         import fcntl
+        mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, mode)
                 return True
             except BlockingIOError:
                 pass
@@ -108,7 +110,7 @@ def unlock_fd(fd: int) -> None:
 
 
 def lock_path(path: Path, *, timeout: float | None, create_dir: bool = False,
-              read_only: bool = False) -> int | None:
+              read_only: bool = False, shared: bool = False) -> int | None:
     """Open *path* (created if missing), wait up to ``timeout`` for its byte lock and return the
     held descriptor; None when the wait expired. The caller closes the descriptor to release.
 
@@ -137,7 +139,7 @@ def lock_path(path: Path, *, timeout: float | None, create_dir: bool = False,
             continue
         try:
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if not lock_fd(fd, wait=True, timeout=remaining):
+            if not lock_fd(fd, wait=True, timeout=remaining, shared=shared):
                 os.close(fd)
                 return None
             if os.name == "nt" or _same_file(fd, path):
@@ -210,6 +212,91 @@ def moved_lock(old: Path, new: Path, *, timeout: float | None):
     finally:
         for fd in reversed(held):
             os.close(fd)
+
+
+_STATE_LOCK_GUARD = threading.Lock()
+_HELD_STATE_LOCKS: dict[tuple[int, int, str], tuple[int, bool]] = {}
+
+
+def install_state_lock_path(state: Path) -> Path:
+    """External per-install-state lifetime lock, outside *state* so it survives deletion of *state*."""
+    return state.parent / ".locks" / f"{state.name}.install.lock"
+
+
+def install_state_dir_for_path(path: Path) -> Path | None:
+    """Return the owning ``<installs>/<key>`` dir for a known state child, or ``None``."""
+    candidate: Path | None = None
+    if path.name in ("pm-runtime", "test-environment"):
+        candidate = path.parent
+    elif path.parent.name == "environments":
+        candidate = path.parent.parent
+    elif path.parent.name == "generations" and path.parent.parent.name == "pm-runtime":
+        candidate = path.parent.parent.parent
+    if candidate is not None and candidate.parent.name == "installs":
+        return candidate
+    return None
+
+
+@contextmanager
+def install_state_lock(state: Path, *, timeout: float | None, exclusive: bool = False):
+    """Hold the shared per-install-state lifetime lock outside *state*.
+
+    Live users and writers (``runtime_lock``, ``lease_directory``, ``prepare_runtime``,
+    ``test-environment``) take a shared lock (``exclusive=False``) so they do not block each
+    other. Collectors take an exclusive lock (``exclusive=True, timeout=0``) across eligibility
+    checks, content removal, and ``state.rmdir()``.
+
+    Re-entrant within the same thread (and PID) for compatible modes (any -> shared,
+    exclusive -> exclusive); upgrading shared -> exclusive in the same thread yields False.
+    When *exclusive* is False and the ``.locks/`` parent is read-only (sandboxed launch),
+    yields True so read-only dependency generations continue to work.
+    """
+    lock = install_state_lock_path(state)
+    key = (os.getpid(), threading.get_ident(), os.path.normcase(os.path.realpath(os.fspath(lock))))
+    with _STATE_LOCK_GUARD:
+        held = _HELD_STATE_LOCKS.get(key)
+        if held is not None:
+            depth, held_exclusive = held
+            if exclusive and not held_exclusive:
+                yield_mode = "deny"
+            else:
+                _HELD_STATE_LOCKS[key] = (depth + 1, held_exclusive)
+                yield_mode = "reenter"
+        else:
+            yield_mode = "acquire"
+    if yield_mode == "deny":
+        yield False
+        return
+    if yield_mode == "reenter":
+        try:
+            yield True
+        finally:
+            with _STATE_LOCK_GUARD:
+                cur = _HELD_STATE_LOCKS.get(key)
+                if cur is not None:
+                    if cur[0] > 1:
+                        _HELD_STATE_LOCKS[key] = (cur[0] - 1, cur[1])
+                    else:
+                        _HELD_STATE_LOCKS.pop(key, None)
+        return
+    try:
+        fd = lock_path(lock, timeout=timeout, create_dir=True, shared=not exclusive)
+    except OSError as exc:
+        if not exclusive and exc.errno in _READ_ONLY_ERRNOS:
+            yield True
+            return
+        fd = None
+    if fd is None:
+        yield False
+        return
+    with _STATE_LOCK_GUARD:
+        _HELD_STATE_LOCKS[key] = (1, exclusive)
+    try:
+        yield True
+    finally:
+        with _STATE_LOCK_GUARD:
+            _HELD_STATE_LOCKS.pop(key, None)
+        os.close(fd)
 
 
 def read_bytes_or_none(path: Path) -> bytes | None:

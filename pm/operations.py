@@ -255,7 +255,8 @@ def _ensure_generation(
     Build at the final path: Windows launchers and scripts embed that path.
     The prior generation survives both successful replacement and failed builds.
     """
-    from pm.filesystem import lock_fd, native
+    from contextlib import nullcontext
+    from pm.filesystem import install_state_dir_for_path, install_state_lock, lock_fd, native
     from pm._uv import _toolchain  # noqa: TID251
     from pm.install import _refuse_lazy, lazy_installs_allowed
     from pm.lock import Lockfile, _write
@@ -293,31 +294,34 @@ def _ensure_generation(
         return existing
     if not explicit and not lazy_installs_allowed():
         raise _refuse_lazy(name, "isolated Python environment is missing or outdated")
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".install.lock").open("a+b") as mutex:
-        lock_fd(mutex.fileno(), wait=True)
-        base_python = selected_python()
-        existing = current(base_python)
-        if existing is not None:
-            return existing
-        if base_python is None:
-            tools = _toolchain(explicit=explicit)
-            if tools is None:
-                raise InstallError(name, "PM's pinned toolchain is unavailable")
-            base_python = tools[1].resolve()
-        generation = root / f"gen-{uuid.uuid4().hex}"
-        generation.mkdir()
-        try:
-            python = build(generation, base_python)
-            if executable is not None and _tool(python, executable) is None:
-                raise InstallError(name, f"installed requirements do not provide {executable!r}")
-            from pm.environments import flush_before_selecting
-            flush_before_selecting()
-            _write(root / "active.json", {"generation": generation.name,
-                                           "inputs": identity(base_python), **record})
-        except BaseException:
-            shutil.rmtree(long_root(generation), ignore_errors=True)
-            raise
+    state = install_state_dir_for_path(root)
+    state_ctx = install_state_lock(state, timeout=None, exclusive=False) if state is not None else nullcontext(True)
+    with state_ctx:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / ".install.lock").open("a+b") as mutex:
+            lock_fd(mutex.fileno(), wait=True)
+            base_python = selected_python()
+            existing = current(base_python)
+            if existing is not None:
+                return existing
+            if base_python is None:
+                tools = _toolchain(explicit=explicit)
+                if tools is None:
+                    raise InstallError(name, "PM's pinned toolchain is unavailable")
+                base_python = tools[1].resolve()
+            generation = root / f"gen-{uuid.uuid4().hex}"
+            generation.mkdir()
+            try:
+                python = build(generation, base_python)
+                if executable is not None and _tool(python, executable) is None:
+                    raise InstallError(name, f"installed requirements do not provide {executable!r}")
+                from pm.environments import flush_before_selecting
+                flush_before_selecting()
+                _write(root / "active.json", {"generation": generation.name,
+                                               "inputs": identity(base_python), **record})
+            except BaseException:
+                shutil.rmtree(long_root(generation), ignore_errors=True)
+                raise
     return python
 
 
