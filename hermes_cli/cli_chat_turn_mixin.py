@@ -288,6 +288,12 @@ class CLIChatTurnMixin:
                 # boundaries (tool-calling loops), reset once per user turn.
                 self._reasoning_shown_this_turn = False
                 self._streamed_text_this_turn = ""
+                now_mono = time.monotonic()
+                self._activity_phase = ""
+                self._phase_start_time = now_mono
+                self._active_tools = []
+                self._last_completed_tool = ""
+                self._last_event_time = now_mono
                 self._chat_setup_turn_audio(turn, message, voice_input)
                 # Per-prompt elapsed timer — frozen when the agent thread finishes.
                 self._prompt_start_time = time.time()
@@ -664,6 +670,11 @@ class CLIChatTurnMixin:
             self._prompt_duration = max(0.0, time.time() - self._prompt_start_time)
             self._prompt_start_time = None
         self._last_turn_finished_at = time.time()  # status bar idle time
+        self._activity_phase = ""
+        self._phase_start_time = 0.0
+        self._active_tools = []
+        self._last_completed_tool = ""
+        self._last_event_time = 0.0
         self._last_turn_result = turn.result
         # AsyncOpenAI clients bound to the worker's now-closed loop would crash
         # prompt_toolkit's loop from __del__ on GC.

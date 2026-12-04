@@ -562,6 +562,11 @@ class CLIInitMixin:
         self._pending_agent_seed = None  # one-shot seed from a slash handler
         self._secret_deadline = 0
         self._tool_start_time: float = 0.0
+        self._activity_phase: str = ""
+        self._phase_start_time: float = 0.0
+        self._active_tools: list[tuple[str, str, float]] = []
+        self._last_completed_tool: str = ""
+        self._last_event_time: float = 0.0
         self._pending_tool_info: dict = {}  # function_name -> [(preview, args)] for stacked scrollback
         self._spinner_text = self._command_status = ""
         self._last_scrollback_tool: str = ""  # "new" mode dedup

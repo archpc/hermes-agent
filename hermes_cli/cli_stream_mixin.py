@@ -58,13 +58,44 @@ class CLIStreamMixin:
             return
         from gateway.warning_notifications import DiagnosticText, render_notification
         def show():
+            now = time.monotonic()
+            self._last_event_time = now
             if not text:
                 self._flush_reasoning_preview(force=True)
+                if getattr(self, "_activity_phase", "") == "thinking":
+                    self._activity_phase = ""
+            else:
+                self._activity_phase = "thinking"
+                self._phase_start_time = now
             self._spinner_text = text or ""
             self._tool_start_time = 0.0  # clear tool timer when switching to thinking
             self._invalidate()
         render_notification(show, platform="cli", diagnostic=isinstance(text, DiagnosticText),
                             user_config=getattr(getattr(self, "agent", None), "_notification_config", None))
+
+    def _on_status(self, event_type: str, message: str = "") -> None:
+        """Called by agent for lifecycle/compaction status updates. Updates live phase & spinner."""
+        if getattr(getattr(self, "agent", None), "_mute_notification_reply", False):
+            return
+        now = time.monotonic()
+        self._last_event_time = now
+        kind = str(event_type or "").strip().lower()
+        msg = " ".join(str(message or "").split()).strip()
+        if kind in {"compacting", "compaction"} or ("compact" in kind and kind != "compacted"):
+            self._activity_phase = "compacting"
+            self._phase_start_time = now
+            self._spinner_text = msg or "Compacting context…"
+        elif kind == "compacted":
+            self._activity_phase = "tool" if getattr(self, "_active_tools", None) else "waiting"
+            self._phase_start_time = now
+            if msg:
+                self._spinner_text = msg
+        else:
+            self._activity_phase = "status"
+            self._phase_start_time = now
+            if msg:
+                self._spinner_text = msg
+        self._invalidate()
 
     def _on_notice(self, notice) -> None:
         """Queue an out-of-band AgentNotice for rendering at the next clean boundary.
@@ -265,6 +296,11 @@ class CLIStreamMixin:
         from cli import _DIM, _RST, _cprint
         if not text:
             return
+        now = time.monotonic()
+        self._last_event_time = now
+        if getattr(self, "_activity_phase", "") != "thinking":
+            self._activity_phase = "thinking"
+            self._phase_start_time = now
         self._reasoning_shown_this_turn = True
         if getattr(self, "_stream_box_opened", False):
             return
@@ -464,6 +500,12 @@ class CLIStreamMixin:
             HermesCLI, _ACCENT, _RST, _STREAM_PARTIAL_PREVIEW_LEN, _cprint, _strip_markdown_syntax, datetime)
         if not text:
             return
+        now = time.monotonic()
+        self._last_event_time = now
+        if getattr(self, "_activity_phase", "") != "streaming":
+            self._activity_phase = "streaming"
+            self._phase_start_time = now
+            self._tool_start_time = 0.0
         # Close a still-open reasoning box on the first content token so the answer streams
         # token-by-token; _close_reasoning_box renders the reasoning tail first, so ordering holds.
         self._close_reasoning_box()
@@ -534,6 +576,12 @@ class CLIStreamMixin:
                 preview = preview[cut + 1:]
             try:
                 self._spinner_text = f"… {preview}"
+                self._invalidate()
+            except Exception:
+                pass
+        elif getattr(self, "_spinner_text", "").startswith("… "):
+            try:
+                self._spinner_text = ""
                 self._invalidate()
             except Exception:
                 pass
@@ -709,6 +757,10 @@ class CLIStreamMixin:
         announced.add(tool_name)
         from agent.display import bridge_generating_phrase, get_tool_emoji
         what = bridge_generating_phrase(tool_name) or tool_name
+        now = time.monotonic()
+        self._last_event_time = now
+        self._activity_phase = "preparing"
+        self._phase_start_time = now
         if getattr(self, "_modern_layout", False):  # the composer rule shows it; scrollback stays quiet
             self._spinner_text = f"{get_tool_emoji(tool_name, default='⚡')} {t('cli.modern.preparing', what=what)}"
             self._invalidate()
@@ -725,6 +777,7 @@ class CLIStreamMixin:
         # MoA reference outputs (display-only events from the MoA facade): render each answer
         # as a labelled thinking-style block BEFORE the aggregator acts.
         if event_type == "moa.reference":
+            self._last_event_time = time.monotonic()
             label = function_name or t("cli.stream.reference_noun")
             text = preview or ""
             idx = kwargs.get("moa_index")
@@ -744,6 +797,10 @@ class CLIStreamMixin:
             self._invalidate()
             return
         if event_type == "moa.aggregating":
+            now = time.monotonic()
+            self._last_event_time = now
+            self._activity_phase = "status"
+            self._phase_start_time = now
             agg = function_name or ""
             self._spinner_text = t("cli.stream.aggregating_detail", detail=agg) if agg else t("cli.stream.aggregating")
             self._invalidate()
@@ -759,8 +816,32 @@ class CLIStreamMixin:
             self._pet_reasoning = True
 
         if event_type == "tool.completed":
-            self._tool_start_time = 0.0
+            now = time.monotonic()
+            self._last_event_time = now
+            active_tools = self.__dict__.setdefault("_active_tools", [])
+            popped_label = ""
+            if function_name:
+                for idx, entry in enumerate(active_tools):
+                    if entry[0] == function_name:
+                        _, popped_label, _ = active_tools.pop(idx)
+                        break
+            self._last_completed_tool = popped_label or (function_name or "")
             self._forget_tool_label(function_name)
+            if active_tools:
+                _rem_fn, rem_label, rem_started = active_tools[0]
+                self._tool_start_time = rem_started
+                self._phase_start_time = rem_started
+                self._activity_phase = "tool"
+                self._spinner_text = (
+                    f"{rem_label} (+{len(active_tools) - 1} active)"
+                    if len(active_tools) > 1
+                    else rem_label
+                )
+            else:
+                self._tool_start_time = 0.0
+                self._spinner_text = ""
+                self._activity_phase = "waiting"
+                self._phase_start_time = now
             self._turn_summary_record(
                 function_name, kwargs.get("result"), kwargs.get("is_error", False))
             # Focus view: count the hidden scrollback line for the post-turn recovery report.
@@ -813,13 +894,24 @@ class CLIStreamMixin:
             return self._show_tool_progress(event_type, function_name, preview, kwargs.get("percent"))
         if function_name and not function_name.startswith("_"):
             from agent.display import get_tool_preview_max_len, tool_row_emoji
+            now = time.monotonic()
+            self._last_event_time = now
             label = preview or function_name
             _pl = get_tool_preview_max_len()
             if _pl > 0 and len(label) > _pl:
                 label = label[:_pl - 3] + "..."
-            self._spinner_text = f"{tool_row_emoji(function_name, function_args)} {label}"
-            self.__dict__.setdefault("_running_tool_labels", {}).setdefault(function_name, []).append(self._spinner_text)
-            self._tool_start_time = time.monotonic()
+            formatted_label = f"{tool_row_emoji(function_name, function_args)} {label}"
+            active_tools = self.__dict__.setdefault("_active_tools", [])
+            active_tools.append((function_name, formatted_label, now))
+            self._activity_phase = "tool"
+            self._phase_start_time = now
+            self._tool_start_time = now
+            self._spinner_text = (
+                f"{formatted_label} (+{len(active_tools) - 1} active)"
+                if len(active_tools) > 1
+                else formatted_label
+            )
+            self.__dict__.setdefault("_running_tool_labels", {}).setdefault(function_name, []).append(formatted_label)
             # Store args for stacked scrollback line on completion
             self._pending_tool_info.setdefault(function_name, []).append(
                 function_args if function_args is not None else {})
@@ -833,15 +925,24 @@ class CLIStreamMixin:
                 del labels[function_name]
 
     def _show_tool_progress(self, event_type, function_name, message, percent) -> None:
-        """Live MCP progress rides the spinner line: ``<tool label> · 42% · message``. The CLI has one
-        spinner, so progress shows only while exactly one call of that tool runs and nothing else does:
-        with parallel calls the label could belong to another call (tool.started carries no call id)."""
+        """Live MCP progress rides the spinner line: ``<tool label> · 42% · message``.
+        When multiple tools are active, prefix with ``function_name`` so progress remains
+        attributed even for parallel calls."""
+        if event_type != "tool.progress":
+            return
+        self._last_event_time = time.monotonic()
         labels = self.__dict__.get("_running_tool_labels", {})
         running = labels.get(function_name) or []
-        if event_type == "tool.progress" and len(running) == 1 and sum(map(len, labels.values())) == 1:
-            parts = [running[0]] + ([f"{percent}%"] if percent is not None else []) + ([message] if message else [])
-            self._spinner_text = " · ".join(parts)
-            self._invalidate()
+        active_count = max(sum(map(len, labels.values())), len(self.__dict__.get("_active_tools", [])))
+        if len(running) == 1 and active_count == 1:
+            prefix = running[0]
+        elif active_count > 1 or function_name:
+            prefix = function_name or (running[0] if running else "tool")
+        else:
+            return
+        parts = [prefix] + ([f"{percent}%"] if percent is not None else []) + ([message] if message else [])
+        self._spinner_text = " · ".join(parts)
+        self._invalidate()
 
     def _on_tool_start(self, tool_call_id: str, function_name: str, function_args: dict):
         """Capture local before-state for write-capable tools."""

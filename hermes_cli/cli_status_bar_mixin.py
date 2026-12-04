@@ -611,10 +611,15 @@ class CLIStatusBarMixin:
     def _render_spinner_text(self) -> str:
         """The live spinner/status text exactly as rendered in the TUI."""
         txt = getattr(self, "_spinner_text", "")
+        if not txt and getattr(self, "_agent_running", False):
+            phase = getattr(self, "_activity_phase", "")
+            last_tool = str(getattr(self, "_last_completed_tool", "") or "").strip()
+            if phase == "waiting":
+                txt = f"Waiting for model · last: {last_tool}" if last_tool else "Waiting for model"
         if not txt:
             return ""
         flow = self._spinner_token_flow()
-        t0 = getattr(self, "_tool_start_time", 0) or 0
+        t0 = getattr(self, "_tool_start_time", 0) or getattr(self, "_phase_start_time", 0) or 0
         if t0 > 0:
             elapsed = time.monotonic() - t0
             # Fixed-width timers (01m05s / " 5.2s") avoid status-line wrap jitter on repaint.
