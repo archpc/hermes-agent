@@ -632,8 +632,13 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
     if not servers:
         logger.debug("No MCP servers configured")
         return []
+    scope = _core._mcp_registry_scope()
     if allowed_mcp_names is not None:
         allowed_set = {str(n) for n in allowed_mcp_names}
+        excluded = {name for name, cfg in servers.items()
+                    if mcp_server_enabled(cfg) and name not in allowed_set}
+        with _core._lock:
+            _core._server_platform_excluded[scope] = excluded
         filtered = {name: cfg for name, cfg in servers.items() if name in allowed_set}
         if len(filtered) != len(servers):
             logger.debug("MCP discovery filter: spawning %d/%d configured server(s) per --toolsets filter "
@@ -642,6 +647,9 @@ def discover_mcp_tools(allowed_mcp_names: Optional[list[str]] = None) -> list[st
         if not servers:
             logger.debug("No MCP servers in --toolsets filter; skipping MCP load entirely")
             return []
+    else:
+        with _core._lock:
+            _core._server_platform_excluded.pop(scope, None)
     # SDK import deferred to here so a config without servers — or a -t filter that keeps
     # none — never pays it.
     if not _core._ensure_mcp_sdk():
@@ -845,10 +853,12 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return bool(server_name and _server_key(server_name) in _core._parallel_safe_servers)
 
 
-def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runtime: bool = True) -> list[dict]:
+def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runtime: bool = True,
+                   allowed_mcp_names: Optional[list[str]] = None) -> list[dict]:
     """Per-server status dicts for banner/TUI: name, transport, tools, connected, disabled,
-    status (connected / disabled / connecting / failed / lazy / configured) and error for failed.
-    Reads cached runtime state only; never connects.
+    status (connected / disabled / connecting / failed / lazy / platform_excluded / configured),
+    diagnostic flags (configured, enabled, platform_excluded, initialization_failed, registered),
+    and error for failed. Reads cached runtime state only; never connects.
 
     ``lazy`` is a registered-but-not-spawned server (``lazy: true``, tools from the schema
     cache): its tools are callable and the process starts on first use. Reporting it as
@@ -877,6 +887,16 @@ def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runt
         lazy_tools = {_key_name(k): len(v) for k, v in _core._lazy_server_tool_names.items()
                       if include_runtime and _key_visible_in_scope(k, current_scope)
                       and k in _core._lazy_server_configs}
+        excluded_in_scope = (set(getattr(_core, "_server_platform_excluded", {}).get(current_scope, set()))
+                             if include_runtime else set())
+        registered_servers = set(_core._mcp_tool_server_names.values()) if include_runtime else set()
+
+    if allowed_mcp_names is not None:
+        allowed_set = {str(n) for n in allowed_mcp_names}
+        platform_excluded_names = {name for name, cfg in configured.items()
+                                   if mcp_server_enabled(cfg) and name not in allowed_set}
+    else:
+        platform_excluded_names = excluded_in_scope
 
     result: list[dict] = []
     for name, cfg in configured.items():
@@ -888,21 +908,29 @@ def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runt
         parked = server is not None and not live and server._park_reason is not None
         # An in-flight or failed first-use connect outranks "lazy": that server is no longer
         # merely waiting to be spawned, and the error is the actionable part.
+        initialization_failed = (not live) and enabled and (name in connect_errors or parked)
+        platform_excluded = ((not live) and enabled and (name not in connecting)
+                             and (not initialization_failed) and (name not in lazy_tools)
+                             and (name in platform_excluded_names))
         status = ("connected" if live else "disabled" if not enabled else "connecting" if name in connecting
-                  else "failed" if name in connect_errors or parked else "lazy" if name in lazy_tools
-                  else "configured")
+                  else "failed" if initialization_failed else "lazy" if name in lazy_tools
+                  else "platform_excluded" if platform_excluded else "configured")
+        tools_count = ((len(server._registered_tool_names) if hasattr(server, "_registered_tool_names")
+                        else len(server._tools)) if live else (lazy_tools[name] if status == "lazy" else 0))
+        registered = bool(tools_count > 0 or (name in registered_servers and (live or status == "lazy")))
         entry = {"name": name, "transport": cfg.get("transport", "http") if "url" in cfg else "stdio",
-                 "tools": 0, "connected": False, "disabled": status == "disabled", "status": status}
+                 "tools": 0, "connected": False, "disabled": status == "disabled", "status": status,
+                 "configured": True, "enabled": enabled, "platform_excluded": platform_excluded,
+                 "initialization_failed": initialization_failed, "registered": registered}
         if live:
             entry["connected"] = True
-            entry["tools"] = (len(server._registered_tool_names) if hasattr(server, "_registered_tool_names")
-                              else len(server._tools))
+            entry["tools"] = tools_count
             if server._sampling:
                 entry["sampling"] = dict(server._sampling.metrics)
         elif status == "failed" and name in connect_errors:
             entry["error"] = connect_errors[name]
         elif status == "lazy":
-            entry["tools"] = lazy_tools[name]
+            entry["tools"] = tools_count
         # Parked on a rejected OAuth credential: the one failure only the user can fix (sign in again).
         entry["needs_auth"] = bool(server is not None and not live and server._auth_park is not None)
         result.append(entry)

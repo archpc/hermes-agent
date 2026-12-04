@@ -525,6 +525,7 @@ _server_tool_scopes: dict[Any, set] = {}
 _server_adopted_identities: dict[Any, dict] = {}
 _server_connecting: set = set()
 _server_connect_errors: dict[Any, str] = {}
+_server_platform_excluded: dict[Optional[str], set[str]] = {}
 # adopter scope -> server names whose shared connection an owner's scoped shutdown tore down;
 # drained by the next discovery pass so the adopter is re-registered (see tools.mcp.lifecycle).
 _orphaned_adopters: dict[str, set] = {}

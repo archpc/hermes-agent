@@ -202,6 +202,14 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
             _core._server_scope_keys.pop(key, None)
             _core._server_tool_scopes.pop(key, None)
             _core._server_adopted_identities.pop(key, None)
+        excluded_map = getattr(_core, "_server_platform_excluded", None)
+        if isinstance(excluded_map, dict):
+            if wildcard:
+                excluded_map.clear()
+            elif names is None:
+                excluded_map.pop(scope, None)
+            elif scope in excluded_map:
+                excluded_map[scope].difference_update(names)
 
     # Fast path: nothing to shut down. The connect-cooldown maps can still be populated here — a server that
     # failed to connect is never recorded in ``_servers`` (that is the very premise of the #50394 cooldown),

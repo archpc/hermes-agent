@@ -164,6 +164,47 @@ def _apply_toolset_change(config: dict, platform: str, toolset_names: list[str],
     _save_platform_tools(config, platform, updated)
 
 
+def _apply_mcp_toolset_change(config: dict, platform: str, mcp_toolsets: list[str], action: str):
+    """Add or remove configured MCP server toolsets (``mcp-<server>``) for a platform,
+    preserving explicit allowlist semantics and existing non-MCP toolsets."""
+    from hermes_cli.tools_config import _save_platform_tools
+    from tools.toolsets import _coerce_platform_toolsets_value, _get_platform_tools, enabled_mcp_server_names
+
+    platform_toolsets = config.setdefault("platform_toolsets", {})
+    if _coerce_platform_toolsets_value(platform_toolsets.get(platform), platform) is None:
+        _save_platform_tools(config, platform, _get_platform_tools(config, platform, include_default_mcp_servers=False))
+
+    configured_mcp = set((config.get("mcp_servers") or {}).keys())
+    enabled_mcp = enabled_mcp_server_names(config)
+    current = list(_coerce_platform_toolsets_value(platform_toolsets.get(platform), platform) or [])
+    has_explicit_mcp = any(
+        (e in configured_mcp or (e.startswith("mcp-") and e[4:] in configured_mcp))
+        for e in current
+    )
+    has_no_mcp = "no_mcp" in current
+
+    if action != "disable":
+        current = [e for e in current if e != "no_mcp"]
+        for ts in mcp_toolsets:
+            srv = ts[4:]
+            if ts not in current and srv not in current:
+                current.append(ts)
+    elif not has_explicit_mcp and not has_no_mcp:
+        remaining = [f"mcp-{s}" for s in sorted(enabled_mcp) if f"mcp-{s}" not in mcp_toolsets]
+        current.extend(remaining if remaining else ["no_mcp"])
+    else:
+        drop_names = set(mcp_toolsets) | {ts[4:] for ts in mcp_toolsets}
+        current = [e for e in current if e not in drop_names]
+        still_has_mcp = any(
+            (e in configured_mcp or (e.startswith("mcp-") and e[4:] in configured_mcp))
+            for e in current
+        )
+        if not still_has_mcp and enabled_mcp and "no_mcp" not in current:
+            current.append("no_mcp")
+
+    platform_toolsets[platform] = sorted(set(current))
+
+
 def _apply_mcp_change(config: dict, targets: list[str], action: str) -> set[str]:
     """Add or remove specific MCP tools from a server's exclude list."""
     failed_servers: set[str] = set()
@@ -248,7 +289,10 @@ def _known_tool_platforms() -> set[str]:
 def tools_disable_enable_command(args):
     """Enable, disable, or list tools for a platform."""
     from hermes_cli.tools_config import load_config, save_config
-    from tools.toolsets import CONFIGURABLE_TOOLSETS, _get_platform_tools, _get_plugin_toolset_keys
+    from tools.toolsets import (
+        CONFIGURABLE_TOOLSETS, _get_platform_tools, _get_plugin_toolset_keys,
+        enabled_mcp_server_names,
+    )
 
     action = args.tools_action
     platform = getattr(args, "platform", "cli")
@@ -267,10 +311,17 @@ def tools_disable_enable_command(args):
         return
 
     targets: list[str] = args.names
-    toolset_targets = [t for t in targets if ":" not in t]
-    mcp_targets = [t for t in targets if ":" in t]
-
     valid_toolsets = {ts_key for ts_key, _, _ in CONFIGURABLE_TOOLSETS} | _get_plugin_toolset_keys()
+    configured_mcp_servers = set((config.get("mcp_servers") or {}).keys())
+    enabled_mcp_servers = enabled_mcp_server_names(config)
+
+    mcp_targets = [t for t in targets if ":" in t]
+    mcp_toolset_targets = [
+        t for t in targets
+        if ":" not in t and t.startswith("mcp-") and t[4:] in configured_mcp_servers and t not in valid_toolsets
+    ]
+    toolset_targets = [t for t in targets if ":" not in t and t not in mcp_toolset_targets]
+
     unknown_toolsets = [t for t in toolset_targets if t not in valid_toolsets]
     for name in unknown_toolsets:
         _print_error(f"Unknown toolset '{name}'")
@@ -280,10 +331,19 @@ def tools_disable_enable_command(args):
     for name in restricted_targets:
         allowed = sorted(_TOOLSET_PLATFORM_RESTRICTIONS.get(name) or set())
         _print_error(f"Toolset '{name}' is not available on platform '{platform}' (only: {', '.join(allowed)})")
-    rejected = set(unknown_toolsets) | set(restricted_targets)
+    disabled_mcp_targets = [
+        t for t in mcp_toolset_targets if action != "disable" and t[4:] not in enabled_mcp_servers
+    ]
+    for name in disabled_mcp_targets:
+        _print_error(f"MCP server '{name[4:]}' is disabled in mcp_servers (set enabled: true first)")
+
+    rejected = set(unknown_toolsets) | set(restricted_targets) | set(disabled_mcp_targets)
     toolset_targets = [t for t in toolset_targets if t not in rejected]
+    mcp_toolset_targets = [t for t in mcp_toolset_targets if t not in rejected]
     if toolset_targets:
         _apply_toolset_change(config, platform, toolset_targets, action)
+    if mcp_toolset_targets:
+        _apply_mcp_toolset_change(config, platform, mcp_toolset_targets, action)
 
     failed_servers: set[str] = set()
     if mcp_targets:

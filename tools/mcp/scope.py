@@ -128,6 +128,11 @@ def rekey_unscoped_connections(scope: str) -> None:
             bare = {k for k in keys if isinstance(k, str)}
             keys.difference_update(bare)
             keys.update((scope, k) for k in bare)
+        excluded = getattr(_core, "_server_platform_excluded", None)
+        if isinstance(excluded, dict) and None in excluded:
+            existing = excluded.get(scope)
+            unscoped = excluded.pop(None)
+            excluded[scope] = (existing | unscoped) if existing is not None else unscoped
         # The owner and the tools follow the key: status, config pruning and /reload mcp select by
         # owner == scope, and teardown deregisters from the owner's overlay, not the global map.
         tool_names = []

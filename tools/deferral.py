@@ -737,6 +737,37 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
+def _platform_excluded_sources(available_names: set[str]) -> list[dict[str, Any]]:
+    """Configured & enabled MCP servers excluded by the active platform's allowlist."""
+    try:
+        from tools.mcp.discovery import get_mcp_status
+        statuses = get_mcp_status()
+    except Exception:
+        return []
+    rows: list[dict[str, Any]] = []
+    for entry in statuses or ():
+        if not entry.get("platform_excluded"):
+            continue
+        name = str(entry.get("name") or "")
+        if not name or name in available_names:
+            continue
+        rows.append({
+            "name": name,
+            "transport": entry.get("transport", "http"),
+            "status": "platform_excluded",
+        })
+    return sorted(rows, key=lambda r: r["name"])
+
+
+def _query_matches_server(query: str, server_name: str) -> bool:
+    import re
+    q_tokens = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) >= 2}
+    s_tokens = {t for t in re.findall(r"[a-z0-9]+", server_name.lower()) if len(t) >= 2}
+    if not q_tokens or not s_tokens:
+        return False
+    return bool(q_tokens & s_tokens) or server_name.lower() in query.lower()
+
+
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
                          connector_search: Optional[Any] = None, call: Optional[Any] = None) -> str:
@@ -758,6 +789,7 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
     available_sources = _available_source_summary(catalog)
+    excluded_sources = _platform_excluded_sources({row["name"] for row in available_sources})
     for position, query in enumerate(queries):
         corpus = catalog + remote_entries[position]
         hits = search_catalog(corpus, query, limit=limit)
@@ -765,13 +797,35 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
             tools_map.setdefault(h.name, _shared_tool_record(h))
         matches = [h.name for h in hits]
         group: dict[str, Any] = {"query": query, "matches": matches}
-        if not matches and available_sources:
-            group["available_sources"] = available_sources
+        relevant_excluded = [s for s in excluded_sources if _query_matches_server(query, s["name"])]
+        if relevant_excluded:
+            group["platform_excluded_sources"] = relevant_excluded
+        elif not matches and excluded_sources:
+            group["platform_excluded_sources"] = excluded_sources
+        if not matches and (available_sources or group.get("platform_excluded_sources")):
+            if available_sources:
+                group["available_sources"] = available_sources
+            if available_sources and group.get("platform_excluded_sources"):
+                group["hint"] = (
+                    "This query returned no lexical matches. Connected sources above remain "
+                    "available (retry tool_search with service name plus a concrete action or "
+                    "object), and platform_excluded_sources are configured/enabled MCP servers "
+                    "excluded by the active platform's toolset allowlist (not absent).")
+            elif group.get("platform_excluded_sources"):
+                group["hint"] = (
+                    "No connected tools matched, but platform_excluded_sources are configured "
+                    "and enabled MCP servers excluded by the active platform's toolset allowlist; "
+                    "their tools are not registered in this session.")
+            else:
+                group["hint"] = (
+                    "This query returned no lexical matches, but the sources above "
+                    "are connected and their tools remain available. Retry "
+                    "tool_search with the service name plus a concrete action or "
+                    "object before concluding the capability is unavailable.")
+        elif relevant_excluded:
             group["hint"] = (
-                "This query returned no lexical matches, but the sources above "
-                "are connected and their tools remain available. Retry "
-                "tool_search with the service name plus a concrete action or "
-                "object before concluding the capability is unavailable.")
+                "Matching MCP server(s) in platform_excluded_sources are configured and enabled "
+                "but excluded by the active platform's toolset allowlist.")
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
