@@ -1353,6 +1353,9 @@ DEFAULT_CONFIG = {
         # suppressed. auto_resume: opt-in (spends tokens unattended), gives up with one failure after the deadline.
         "surface_child_process_notifications": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
+        # Give each delegated child its own git worktree off HEAD so parallel children never contend
+        # for one working copy (git-only, local-backend-only; otherwise silently ignored).
+        "worktree_isolation": False,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
     # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
