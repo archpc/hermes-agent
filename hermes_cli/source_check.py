@@ -288,14 +288,56 @@ def _installed_git(git: str) -> str:
     return _git_executable()
 
 
+@dataclass(frozen=True)
+class _HeadState:
+    """HEAD, current branch and worktree dirtiness from one ``git`` child."""
+    head: Optional[str]
+    branch: Optional[str]
+    dirty: bool
+
+
+def _read_head_state(root: Path, git: str, timeout: int = 5) -> Optional[_HeadState]:
+    """Read HEAD/branch/dirty with ONE `git status --porcelain=v2 --branch` spawn.
+
+    The v2 header carries ``# branch.oid <sha>`` and ``# branch.head <name>`` and every
+    changed path is a record after it, so the three facts the update check needs no longer
+    cost three separate ``rev-parse``/``status`` children (and no second ``status`` that
+    re-refreshes the index). ``dirty`` keeps `status --porcelain` semantics: untracked files
+    count. None when git could not answer (missing repo, timeout, git < 2.11).
+    """
+    raw = _git_stdout(["status", "--porcelain=v2", "--branch"], cwd=root, git=git, timeout=timeout)
+    if not raw:
+        return None
+    head: Optional[str] = None
+    branch: Optional[str] = None
+    dirty = False
+    for line in raw.splitlines():
+        if line.startswith("# branch.oid "):
+            value = line[len("# branch.oid "):].strip()
+            head = value if _is_full_sha(value) else None
+        elif line.startswith("# branch.head "):
+            value = line[len("# branch.head "):].strip()
+            # `rev-parse --abbrev-ref HEAD` answers "HEAD" for a detached checkout and
+            # nothing for a repo without a commit yet; keep both old answers.
+            branch = "HEAD" if value == "(detached)" else (None if value == "(unknown)" else value)
+        elif line and not line.startswith("# "):
+            dirty = True
+    return _HeadState(head, branch, dirty)
+
+
 def _read_checkout(root: Path, git: str, embedded: Optional[str]) -> _Checkout:
-    # An embedded revision has no checkout to ask: it always tracks the official repository.
-    head = embedded or _git_stdout(["rev-parse", "HEAD"], cwd=root, git=git)
-    current_branch = None if embedded else _git_stdout(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root, git=git)
+    # HEAD, branch and dirtiness come from ONE `status --porcelain=v2 --branch` child. This
+    # used to cost four (`rev-parse HEAD`, `rev-parse --abbrev-ref`, `remote get-url`,
+    # `status --porcelain`) — and the plain `status` form also re-refreshed the index with an
+    # optional lock while `--no-optional-locks -uno` did the same walk elsewhere in the same
+    # `hermes --version` run (report 05, O-2).
+    state = None if embedded else _read_head_state(root, git)
+    head = embedded or (state.head if state is not None else None)
+    current_branch = None if embedded else (state.branch if state is not None else None)
     origin = "" if embedded else (_git_stdout(["remote", "get-url", "origin"], cwd=root, git=git) or "")
     match = _GITHUB_ORIGIN.fullmatch(origin)
     repository = OFFICIAL_REPOSITORY if embedded else (match[1] if match else None)
-    dirty = False if embedded else bool(_git_stdout(["status", "--porcelain"], cwd=root, git=git))
+    dirty = bool(state.dirty) if state is not None else False
     return _Checkout(root, git, embedded, head, current_branch, origin, repository, dirty)
 
 

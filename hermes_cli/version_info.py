@@ -216,56 +216,39 @@ def _stamp_version_info() -> VersionInfo | None:
 
 
 def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> VersionInfo:
-    commit = _run_git(repo_dir, "rev-parse", "HEAD")
-    # A detached HEAD has no branch. Leave the field None: every formatter
-    # already prints the commit separately and handles a missing branch.
-    branch = _run_git(repo_dir, "branch", "--show-current")
-    commit_date_raw = _run_git(repo_dir, "log", "-1", "--format=%ct", "HEAD")
+    """Provenance for a source checkout in TWO `git` children (was seven).
+
+    Child 1 answers HEAD + branch + dirtiness from `status --porcelain=v2 --branch`
+    (its `# branch.oid` / `# branch.head` header replaces `rev-parse HEAD`,
+    `rev-parse --abbrev-ref` and the separate dirty walk). Child 2 answers the merged
+    stable tag list, the commit distance to each, HEAD's commit date and the short sha
+    from one `for-each-ref` pass — `%(ahead-behind:HEAD)` *is* `rev-list --count tag..HEAD`
+    and the current branch ref carries HEAD's committer date and `%(objectname:short=7)`.
+
+    Anything the consolidated pass cannot answer (git older than the `ahead-behind` atom,
+    a detached HEAD with no branch ref) falls back to the previous probes, so the reported
+    version string, its `.dirty` suffix and ``commit_date`` are byte-identical.
+    """
+    commit, branch, dirty = _git_head_state(repo_dir, include_untracked=include_untracked)
+    commit_date_raw, short_commit, tag_distances = _git_release_metadata(repo_dir, branch)
+
     commit_date: int | None = None
     if commit_date_raw and commit_date_raw.isdigit():
         commit_date = int(commit_date_raw)
-    try:
-        # -uno: skip the untracked-file scan. This runs on the startup-banner
-        # path, and a full working-tree walk costs real time on large or cold
-        # checkouts. Same semantics as write_install_stamp.py.
-        # The 3 s timeout kills a slow status (a partial clone lazily fetching a tree, a cold or
-        # scanned disk), and a status killed while refreshing the index strands .git/index.lock:
-        # the update's own merge then dies on "File exists" (#132089). A read-only probe takes
-        # no optional lock.
-        status_command = ["git", "--no-optional-locks", "status", "--porcelain"]
-        if not include_untracked:
-            status_command.append("-uno")
-        dirty = False
-        if not _git_unusable(repo_dir):
-            dirty_result = subprocess.run(
-                status_command,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=3,
-                cwd=str(repo_dir),
-                check=False,
-            )
-            dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
-    except (OSError, subprocess.SubprocessError):
-        dirty = False
-
-    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*")
-    releases = [
-        tag[1:]
-        for tag in (tags or "").splitlines()
-        if STABLE_TAG_RE.fullmatch(tag)
-    ]
-    base_version = (
-        max(releases, key=lambda value: tuple(int(part) for part in value.split(".")))
-        if releases else "unknown"
+    releases = sorted(
+        (tag[1:] for tag in tag_distances if STABLE_TAG_RE.fullmatch(tag)),
+        key=lambda value: tuple(int(part) for part in value.split(".")),
     )
-    distance = _parse_nonnegative(
-        _run_git(repo_dir, "rev-list", "--count", f"v{base_version}..HEAD")
-    ) if releases else None
+    base_version = releases[-1] if releases else "unknown"
+    distance = tag_distances.get(f"v{base_version}") if releases else None
     if not releases:
         base_version, distance = _calver_release_version(repo_dir) or ("unknown", None)
-    short_commit = _run_git(repo_dir, "rev-parse", "--short=7", "HEAD")
+    if base_version != "unknown" and distance is None:
+        # A merged tag with no `ahead-behind` reading (very old git): count it the old way.
+        distance = _parse_nonnegative(
+            _run_git(repo_dir, "rev-list", "--count", f"v{base_version}..HEAD"))
+    if not short_commit and commit:
+        short_commit = commit[:7]
     if base_version == "unknown" and short_commit:
         display_version = f"git.{short_commit}{'.dirty' if dirty else ''}"
     else:
@@ -273,6 +256,88 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
 
     return VersionInfo(
         base_version, display_version, distance, commit, branch, "git", dirty, commit_date
+    )
+
+
+def _git_head_state(repo_dir: Path, *, include_untracked: bool = False) -> tuple[str | None, str | None, bool]:
+    """``(commit, branch, dirty)`` from ONE `status --porcelain=v2 --branch` child.
+
+    ``--no-optional-locks`` keeps the read-only probe off the index lock (#132089); ``dirty``
+    keeps `status --porcelain` semantics for the caller's ``include_untracked`` choice:
+    a tracked-only diff by default (the banner path must not walk a cold tree), untracked
+    files counting when an install stamp or the updater asks.
+    """
+    args = ["--no-optional-locks", "status", "--porcelain=v2", "--branch"]
+    if not include_untracked:
+        args.append("--untracked-files=no")
+    raw = _run_git(repo_dir, *args)
+    if not raw:
+        commit = _run_git(repo_dir, "rev-parse", "HEAD")
+        branch = _run_git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD") if commit else None
+        if branch == "HEAD":
+            branch = None
+        return commit, branch, False
+    commit: str | None = None
+    branch: str | None = None
+    dirty = False
+    for line in raw.splitlines():
+        if line.startswith("# branch.oid "):
+            value = line[len("# branch.oid "):].strip()
+            commit = value if value and value != "(initial)" else None
+        elif line.startswith("# branch.head "):
+            value = line[len("# branch.head "):].strip()
+            # `branch --show-current` answered nothing for a detached HEAD (and for a repo
+            # with no commit yet): both stay None so formatters keep handling a missing branch.
+            branch = None if value in ("(detached)", "(unknown)") else value
+        elif line and not line.startswith("# "):
+            dirty = True
+    return commit, branch, dirty
+
+
+# `%(ahead-behind:<rev>)` == "<ahead> <behind>" against HEAD; for a merged tag the behind
+# count is exactly `rev-list --count <tag>..HEAD`, and the branch ref carries HEAD's own
+# committer date and short object name.
+_REF_METADATA_FORMAT = "%(refname)\t%(objectname:short=7)\t%(committerdate:unix)\t%(ahead-behind:HEAD)"
+
+
+def _git_release_metadata(
+    repo_dir: Path, branch: str | None
+) -> tuple[str | None, str | None, dict[str, int | None]]:
+    """``(commit_date, short_commit, {tag: distance})`` — ONE `for-each-ref`, with fallbacks."""
+    patterns = ["refs/tags/v[0-9]*"]
+    if branch and branch != "HEAD":
+        patterns.append(f"refs/heads/{branch}")
+    raw = _run_git(repo_dir, "for-each-ref", "--merged=HEAD", f"--format={_REF_METADATA_FORMAT}", *patterns)
+    if raw:
+        commit_date: str | None = None
+        short_commit: str | None = None
+        distances: dict[str, int | None] = {}
+        branch_ref = f"refs/heads/{branch}" if branch and branch != "HEAD" else None
+        for line in raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) != 4:
+                continue
+            ref, short, when, ahead_behind = parts
+            if branch_ref and ref == branch_ref:
+                short_commit = short or None
+                commit_date = when or None
+                continue
+            if ref.startswith("refs/tags/"):
+                behind = ahead_behind.split()[-1] if ahead_behind else ""
+                distances[ref[len("refs/tags/"):]] = (
+                    int(behind) if behind.isdigit() else None)
+        if commit_date is None:
+            # Detached HEAD (no branch ref to ask): one extra probe, detached checkouts only.
+            commit_date = _run_git(repo_dir, "log", "-1", "--format=%ct", "HEAD")
+        return commit_date, short_commit, distances
+    # git without the `ahead-behind` atom: the pre-consolidation probes, unchanged.
+    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*")
+    names = [tag for tag in (tags or "").splitlines() if tag]
+    distances = {name: None for name in names}
+    return (
+        _run_git(repo_dir, "log", "-1", "--format=%ct", "HEAD"),
+        _run_git(repo_dir, "rev-parse", "--short=7", "HEAD"),
+        distances,
     )
 
 

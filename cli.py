@@ -950,6 +950,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         finally:
             self._active_session_lease = None
 
+    # Pet animation cadence. The loop only exists while a pet is enabled (see
+    # CLIStatusBarMixin._pet_start_anim), so these never cost anything with `display.pet` off.
     _PET_FRAME_INTERVAL = 0.16
     _PET_CFG_INTERVAL = 2.5
 
@@ -1505,6 +1507,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
                 _mark_tui_input_modes_active()
                 if self._tui_multiline_shortcuts:
                     _enable_extended_enter_keys(app.output)
+                # Lazy: starts the pet animation thread only when `display.pet` is on
+                # (the default is off → no 6.25 Hz thread, no per-2.5 s config re-read).
                 self._pet_start_anim()
                 app.run()
         except (EOFError, KeyboardInterrupt, BrokenPipeError):

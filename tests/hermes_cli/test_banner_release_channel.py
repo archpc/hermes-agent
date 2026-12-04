@@ -23,7 +23,14 @@ def test_release_channel_never_compares_main_or_reuses_main_cache(tmp_path, monk
     monkeypatch.setattr("hermes_cli.config.get_project_root", lambda: root)
     head = "a" * 40
     target = "b" * 40
-    monkeypatch.setattr(source_check, "_git_stdout", lambda args, **kw: head if args == ["rev-parse", "HEAD"] else "https://github.com/example/fork.git")
+    def _git_stdout(args, **kw):
+        # The checkout read is one `status --porcelain=v2 --branch` snapshot (HEAD + branch)
+        # plus the origin probe; keep the test's intent (this head, this fork remote).
+        if args[:2] == ["status", "--porcelain=v2"]:
+            return f"# branch.oid {head}\n# branch.head main"
+        return head if args == ["rev-parse", "HEAD"] else "https://github.com/example/fork.git"
+
+    monkeypatch.setattr(source_check, "_git_stdout", _git_stdout)
     (get_hermes_home() / "config.yaml").write_text(json.dumps({
         "update": {"installs": {install_id(root): {"path": str(root), "channel": channel}}}
     }))

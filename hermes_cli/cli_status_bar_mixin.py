@@ -945,44 +945,77 @@ class CLIStatusBarMixin:
             return len(grids[0]) if grids and grids[0] else 0
 
     def _pet_anim_loop(self) -> None:
-        """Advance the frame + invalidate on a timer while a pet is enabled."""
-        while self._pet_anim_running:
-            time.sleep(self._PET_FRAME_INTERVAL)
-            if getattr(self, "_terminal_io_broken", False):
-                self._pet_anim_running = False
-                break
-            now = time.monotonic()
-            if now - self._pet_cfg_checked >= self._PET_CFG_INTERVAL:
-                self._pet_cfg_checked = now
-                self._pet_resolve_config()
-            if not self._pet_enabled:
-                continue
-            with self._pet_lock:
-                self._pet_frame_idx += 1
-                kitty = self._pet_renderer is not None and self._pet_renderer.mode == "kitty"
-            if kitty:
-                self._pet_queue_kitty_frame()
-            app = getattr(self, "_app", None)
-            if app is not None:
-                try:
-                    app.invalidate()
-                except OSError as exc:
-                    if getattr(exc, "errno", None) == errno.EIO:
-                        self._mark_terminal_io_broken("pet_anim")
+        """Advance the frame + invalidate on a timer while a pet is enabled.
+
+        Started only when a pet is actually on (:meth:`_pet_start_anim`), so a CLI with
+        ``display.pet`` off — the default — has no animation thread at all. While it runs
+        the 2.5 s config re-read stays: it is how ``/pet off`` or ``hermes pets`` from
+        another shell takes effect without a restart. The first disabled verdict ends the
+        thread instead of waking every 0.16 s forever.
+        """
+        try:
+            while self._pet_anim_running:
+                time.sleep(self._PET_FRAME_INTERVAL)
+                if getattr(self, "_terminal_io_broken", False):
+                    break
+                now = time.monotonic()
+                if now - self._pet_cfg_checked >= self._PET_CFG_INTERVAL:
+                    self._pet_cfg_checked = now
+                    self._pet_resolve_config()
+                    if not self._pet_enabled:
                         break
-                except Exception:
-                    pass
+                if not self._pet_enabled:
+                    continue
+                with self._pet_lock:
+                    self._pet_frame_idx += 1
+                    kitty = self._pet_renderer is not None and self._pet_renderer.mode == "kitty"
+                if kitty:
+                    self._pet_queue_kitty_frame()
+                app = getattr(self, "_app", None)
+                if app is not None:
+                    try:
+                        app.invalidate()
+                    except OSError as exc:
+                        if getattr(exc, "errno", None) == errno.EIO:
+                            self._mark_terminal_io_broken("pet_anim")
+                            break
+                    except Exception:
+                        pass
+        finally:
+            self._pet_anim_running = False
 
     def _pet_start_anim(self) -> None:
-        if self._pet_anim_running:
+        """Start the animation thread — only when a pet is actually enabled.
+
+        ``display.pet`` is off by default: resolving it here and returning keeps the CLI
+        free of a 6.25 Hz thread (and of the per-2.5 s ``load_config()`` deepcopy) until a
+        pet exists. Call it again after anything that may have turned a pet on
+        (:meth:`_pet_sync_anim`).
+        """
+        if getattr(self, "_pet_anim_running", False):
             return
         self._pet_resolve_config()
+        self._pet_cfg_checked = time.monotonic()
+        if not getattr(self, "_pet_enabled", False):
+            return
         view = self._pet_view()
         if view is not None and view[1]:
             self._pet_queue_kitty_frame()
         self._pet_anim_running = True
         self._pet_anim_thread = threading.Thread(target=self._pet_anim_loop, daemon=True)
         self._pet_anim_thread.start()
+
+    def _pet_sync_anim(self) -> None:
+        """Re-resolve the pet and start its animation thread if it is now enabled.
+
+        The idle/REPL boundary hook for ``/pet``, ``hermes pets``, or a hand edit of
+        ``display.pet``: with the animation thread gone in the disabled case this is what
+        keeps a pet toggle live without a restart. A no-op while the thread already runs
+        (the loop's own 2.5 s config re-read handles turning it off).
+        """
+        if getattr(self, "_pet_anim_running", False):
+            return
+        self._pet_start_anim()
 
     def _pet_stop_anim(self) -> None:
         self._pet_anim_running = False

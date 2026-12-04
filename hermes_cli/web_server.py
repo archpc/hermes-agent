@@ -28,7 +28,7 @@ from hermes_cli.pty_session import run_reaper
 from hermes_cli import web_server_file_tickets as _file_tickets
 from hermes_cli.web_server_session_token import resolve_session_token
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 
 from hermes_cli._startup_fast import project_root_str
@@ -538,6 +538,15 @@ class DashboardHealth:
         self.selftest_http_status = http_status
         self.selftest_at = time.time()
 
+    def mark_selftest_dormant(self) -> None:
+        """Record that the self-test is intentionally not running (nobody connected).
+
+        Back to ``unknown`` rather than keeping the last verdict: ``/api/status`` must not
+        report a stale ``ok``/``failing`` for a probe that a client-scoped loop parked.
+        """
+        self.selftest_status = "unknown"
+        self.selftest_http_status = None
+
     def recent_error_count(self) -> int:
         cutoff = time.time() - self.window_seconds
         while self._error_times and self._error_times[0] < cutoff:
@@ -562,6 +571,13 @@ DASHBOARD_HEALTH = DashboardHealth()
 @app.middleware("http")
 async def _dashboard_health_middleware(request: Request, call_next):
     """Outermost non-CORS middleware: count unhandled exceptions and 5xx; re-raises, never alters."""
+    # Real traffic is what wakes the client-scoped idle loops (self-test + loop heartbeat).
+    # The self-test's own probe carries the marker header so it cannot keep them awake.
+    gate = getattr(request.app.state, "dashboard_activity_gate", None)
+    marker = request.headers.get(_SELFTEST_MARKER_HEADER, "")
+    is_internal_selftest = bool(marker) and hmac.compare_digest(marker, _SELFTEST_MARKER_TOKEN)
+    if gate is not None and not is_internal_selftest:
+        gate.note_request()
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -601,8 +617,128 @@ app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_header
 
 # Authenticated-route self-test: one in-process request per minute against a
 # cheap DB-touching route, catching "liveness fine but every authed request 500s".
+# Client-scoped: with nobody attached there is nobody to report to, so the loop
+# parks (see DashboardActivityGate) and the next real request surfaces the same signal.
 _DASHBOARD_SELFTEST_INTERVAL_SECONDS = 60.0
 _DASHBOARD_SELFTEST_ROUTE = "/api/sessions?limit=1"
+# Marks the in-process probe with an unforgeable per-process secret so external clients
+# cannot spoof the header to suppress activity accounting on the gate.
+_SELFTEST_MARKER_HEADER = "X-Hermes-Selftest"
+_SELFTEST_MARKER_TOKEN = secrets.token_hex(16)
+# A request this recent counts as "someone is using this dashboard" even after the last
+# WebSocket closed (a page that only polls /api/status, a tab mid-navigation).
+_DASHBOARD_ACTIVITY_GRACE_SECONDS = 300.0
+
+
+class DashboardActivityGate:
+    """Live dashboard-client count + last-activity stamp for the client-scoped idle loops.
+
+    The 60 s authenticated self-test and the 2 s loop heartbeat exist to notice "the socket
+    answers but every authed request 500s" and "the event loop was GIL-stalled" *for a
+    connected client*. On an unvisited dashboard they are pure idle work — report 07 measured
+    one authed HTTP + state.db round trip a minute and 0.5 Hz wakeups for 28.6 h of nobody
+    attached. While :meth:`active` is false both loops park on :attr:`wake` (zero timers,
+    zero requests) and the first WebSocket accept or HTTP request wakes them.
+
+    All methods must be called on the serving event loop (ASGI middleware/WS accept and the
+    lifespan's tasks all run there); ``asyncio.Event`` is not thread-safe.
+    """
+
+    def __init__(self, *, grace_seconds: float = _DASHBOARD_ACTIVITY_GRACE_SECONDS,
+                 now: Callable[[], float] = time.monotonic) -> None:
+        self._now = now
+        self._grace = grace_seconds
+        self._live = 0
+        self._last_activity = now()
+        self._wake = asyncio.Event()
+        self._on_resume: Optional[Callable[[], None]] = None
+
+    # -- ASGI WebSocket tracking protocol (wrap_asgi_with_ws_tracking calls these) --
+    def on_open(self) -> None:
+        self.client_connected()
+
+    def on_close(self) -> None:
+        self.client_disconnected()
+
+    def client_connected(self) -> None:
+        self._live += 1
+        self._note_activity()
+
+    def client_disconnected(self) -> None:
+        self._live = max(0, self._live - 1)
+        self._note_activity()
+
+    def note_request(self) -> None:
+        """Mark an HTTP request as real activity (self-test probes must not call this)."""
+        self._note_activity()
+
+    def live_count(self) -> int:
+        return self._live
+
+    def active(self) -> bool:
+        """True while a client is attached or one was served inside the grace window."""
+        return self._live > 0 or (self._now() - self._last_activity) < self._grace
+
+    async def wait_until_active(self) -> None:
+        """Block until a client connects or a request arrives — no timers, no polling."""
+        while not self.active():
+            self._wake.clear()
+            if self.active():  # activity landed between the check and the clear
+                return
+            await self._wake.wait()
+
+    def on_resume(self, callback: Callable[[], None]) -> None:
+        """Arm a one-shot callback for the next activity (used to re-arm the heartbeat)."""
+        self._on_resume = callback
+
+    def _note_activity(self) -> None:
+        self._last_activity = self._now()
+        self._wake.set()
+        callback, self._on_resume = self._on_resume, None
+        if callback is not None:
+            callback()
+
+
+app.state.dashboard_activity_gate = DashboardActivityGate()
+
+
+# Loop heartbeat watchdog (CF-1): a 2 s tick whose drift equals any GIL stall, so a
+# stalled-loop WS drop is diagnosable from the log. Client-scoped like the self-test: a stall
+# only matters to a client waiting on this loop, and with nobody attached this chain was the
+# dashboard's only sub-minute timer (0.5 Hz / 43k wakes a day on the host audited in report
+# 07). It parks when the gate says nobody is attached and re-arms on the next WebSocket
+# accept or HTTP request.
+_LOOP_HEARTBEAT_INTERVAL_SECONDS = 2.0
+_LOOP_HEARTBEAT_STALL_SECONDS = 5.0
+
+
+def _start_loop_heartbeat(loop, *, gate: "DashboardActivityGate | None" = None) -> Callable[[], None]:
+    """Arm the loop-stall watchdog on *loop*; returns its idempotent re-arm function."""
+    armed = False
+
+    def arm() -> None:
+        nonlocal armed
+        if armed:
+            return
+        armed = True
+        loop.call_later(
+            _LOOP_HEARTBEAT_INTERVAL_SECONDS, tick,
+            loop.time() + _LOOP_HEARTBEAT_INTERVAL_SECONDS,
+        )
+
+    def tick(expected: float) -> None:
+        nonlocal armed
+        armed = False
+        drift = loop.time() - expected
+        if drift > _LOOP_HEARTBEAT_STALL_SECONDS:
+            _log.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
+        if gate is None or gate.active():
+            arm()
+        else:
+            gate.on_resume(arm)
+
+    arm()
+    return arm
 
 
 async def _dashboard_selftest_once() -> None:
@@ -612,23 +748,35 @@ async def _dashboard_selftest_once() -> None:
     except ImportError:
         return  # optional dependency — leave status "unknown"
     try:
-        # Loopback base_url so the Host-header middleware accepts the request.
+        # Loopback base_url so the Host-header middleware accepts the request. The marker
+        # header keeps this probe from counting as client activity on the gate that gates it.
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-            resp = await client.get(_DASHBOARD_SELFTEST_ROUTE, headers={_SESSION_HEADER_NAME: _SESSION_TOKEN})
+            resp = await client.get(
+                _DASHBOARD_SELFTEST_ROUTE,
+                headers={_SESSION_HEADER_NAME: _SESSION_TOKEN, _SELFTEST_MARKER_HEADER: _SELFTEST_MARKER_TOKEN},
+            )
         DASHBOARD_HEALTH.record_selftest(resp.status_code == 200, resp.status_code)
     except Exception:
         DASHBOARD_HEALTH.record_selftest(False, None)
 
 
-async def _dashboard_selftest_loop() -> None:
-    """Periodic self-test driver started from the lifespan."""
+async def _dashboard_selftest_loop(gate: "DashboardActivityGate | None" = None) -> None:
+    """Periodic self-test driver started from the lifespan, parked while nobody is attached."""
     try:
         import httpx
     except ImportError:
         _log.debug("httpx unavailable — dashboard self-test disabled")
         return
+    if gate is None:
+        gate = getattr(app.state, "dashboard_activity_gate", None)
     while True:
+        if gate is not None and not gate.active():
+            # Nobody to report to: say so on /api/status and sleep with zero timers armed.
+            DASHBOARD_HEALTH.mark_selftest_dormant()
+            await gate.wait_until_active()
         await asyncio.sleep(_DASHBOARD_SELFTEST_INTERVAL_SECONDS)
+        if gate is not None and not gate.active():
+            continue  # the client left while we slept — park instead of probing a vacuum
         # OAuth-gated binds don't honour the session token; the probe would false-alarm 401.
         if getattr(app.state, "auth_required", False):
             continue
@@ -1101,12 +1249,20 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
     served_app = app
     ping_interval, ping_timeout = (None, None) if _is_loopback else (
         _ws_ping_setting("ws_ping_interval"), _ws_ping_setting("ws_ping_timeout"))
+    from hermes_cli.web_server_idle_exit import wrap_asgi_with_ws_tracking
+
     if ssh_isolated:
         from hermes_cli.web_server_idle_exit import (
-            TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S, IdleClientTracker, wrap_asgi_with_ws_tracking)
+            TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S, IdleClientTracker)
         app.state.ssh_isolated_clients = IdleClientTracker()
         served_app = wrap_asgi_with_ws_tracking(app, app.state.ssh_isolated_clients)
         ping_interval, ping_timeout = TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S
+    # Live-client presence for the self-test/heartbeat gate: one `websocket` check per
+    # request at the ASGI boundary, and every WS route (/api/ws, /api/pty, /api/events, …)
+    # is counted without touching a handler.
+    _activity_gate = getattr(app.state, "dashboard_activity_gate", None)
+    if _activity_gate is not None:
+        served_app = wrap_asgi_with_ws_tracking(served_app, _activity_gate)
 
     _uvicorn_console_logging()  # log_config=None: uvicorn's dictConfig would close every live handler
     config = uvicorn.Config(
@@ -1370,21 +1526,9 @@ def _on_server_started(
 
     _best_effort("loop noise filter install", _install_noise_filter)
 
-    # Loop heartbeat watchdog (CF-1): a 2s call_later tick whose drift equals
-    # any GIL stall, so a stalled-loop WS drop is diagnosable from the log.
-    # call_later (not a task) dies with the loop — nothing to cancel.
-    _hb_interval = 2.0
-    _hb_stall_threshold = 5.0
-    _hb_loop = asyncio.get_running_loop()
-
-    def _loop_heartbeat(expected: float) -> None:
-        now = _hb_loop.time()
-        drift = now - expected
-        if drift > _hb_stall_threshold:
-            _log.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
-        _hb_loop.call_later(_hb_interval, _loop_heartbeat, now + _hb_interval)
-
-    _hb_loop.call_later(_hb_interval, _loop_heartbeat, _hb_loop.time() + _hb_interval)
+    # Loop heartbeat watchdog (CF-1): a 2s tick whose drift equals any GIL stall, so a
+    # stalled-loop WS drop is diagnosable from the log. It dies with the loop — nothing to cancel.
+    _start_loop_heartbeat(asyncio.get_running_loop(), gate=getattr(app.state, "dashboard_activity_gate", None))
 
 
 def _windows_serve_loop_factory(config):

@@ -135,7 +135,10 @@ async def standalone_lifespan(app: "FastAPI"):
     PTY_REGISTRY.reopen()
     pty_reaper_task = asyncio.create_task(run_reaper(PTY_REGISTRY))
     # Periodic authenticated self-test feeding the ``dashboard`` component on /api/status.
-    selftest_task = asyncio.create_task(_dashboard_selftest_loop())
+    # Client-scoped: parks (zero requests, zero timers) while the activity gate sees no
+    # attached client and no request inside its grace window.
+    selftest_task = asyncio.create_task(
+        _dashboard_selftest_loop(getattr(app.state, "dashboard_activity_gate", None)))
     # Live auto-archive timer, independent of list requests.
     auto_archive_task = asyncio.create_task(_auto_archive_ticker_loop())
 
@@ -213,7 +216,10 @@ async def http_lifespan(app: FastAPI):
     PTY_REGISTRY.reopen()  # a prior lifespan's close_all() refuses spawns until reopened
     tasks = [
         asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
-        asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
+        asyncio.create_task(
+            _dashboard_selftest_loop(getattr(app.state, "dashboard_activity_gate", None)),
+            name="gateway-api-selftest",
+        ),
     ]
     try:
         async with AsyncExitStack() as surface:

@@ -28,6 +28,12 @@ logger = logging.getLogger("cli")
 class CLITuiRuntimeMixin:
     """Classic-TUI run loop phases: input processing, after-turn bookkeeping, startup banner/prewarm/maintenance, prompt_toolkit application build, signal handlers and shutdown."""
 
+    # Idle wait for the REPL worker. 10 Hz was legacy: every consumer of
+    # ``_tui_idle_tick`` is already internally rate-limited (config watch 5 s, termios 1 s,
+    # /loop 2 s, parked-goal 5 s) or tolerant of a second, so waking 10x a second bought
+    # nothing but ~36k context switches/hour. Queue input still wakes the wait immediately.
+    _IDLE_INPUT_TIMEOUT = 1.0
+
     def _tui_process_loop(self):
         """REPL worker thread: drain ``_pending_input``, run idle housekeeping, dispatch each input."""
         held = None
@@ -40,9 +46,10 @@ class CLITuiRuntimeMixin:
                     held, user_input = self._tui_hold_step(held)
                     if user_input is not None:
                         self._tui_process_one_input(user_input)
+                        self._pet_sync_anim()  # /pet & friends take effect without a restart
                     continue
                 try:
-                    user_input = self._pending_input.get(timeout=0.1)
+                    user_input = self._pending_input.get(timeout=self._IDLE_INPUT_TIMEOUT)
                 except queue.Empty:
                     if not self._agent_running:
                         self._tui_idle_tick()
@@ -51,6 +58,7 @@ class CLITuiRuntimeMixin:
                 held = OwnQueueHold.begin(self, user_input)
                 if held is None:
                     self._tui_process_one_input(user_input)
+                    self._pet_sync_anim()  # /pet & friends take effect without a restart
             except Exception as e:
                 if isinstance(e, OSError) and e.errno == errno.EIO:
                     self._mark_terminal_io_broken("process_loop")
@@ -74,7 +82,14 @@ class CLITuiRuntimeMixin:
 
     def _tui_idle_tick(self):
         """Idle housekeeping between inputs (agent not running)."""
+        cfg_sig = getattr(self, "_config_sig", None)
         self._check_config_mcp_changes()  # auto-reload MCP on mcp_servers change
+        # Pet setup is lazy (no thread with `display.pet` off). The config watch above already
+        # stat()ed config.yaml: a changed signature re-resolves the pet from that one cheap
+        # probe, so `/pet` or `hermes pets` still applies live without any extra syscall.
+        if getattr(self, "_config_sig", None) != cfg_sig:
+            with suppress(Exception):
+                self._pet_sync_anim()
         # Termios drift heal first: a drifted tty makes the CLI look dead while the loop is healthy.
         for step in (
             self._check_termios_drift,
