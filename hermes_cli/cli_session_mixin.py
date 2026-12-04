@@ -687,6 +687,16 @@ class CLISessionMixin:
                 print(t("cli.session.new_session_titled", title=title))
             else:
                 print(t("cli.session.new_session"))
+        # Tests may drive new_session unbound on a SimpleNamespace without mixin methods.
+        sync_tmux = getattr(self, "_sync_tmux_window_name", None)
+        if callable(sync_tmux):
+            sync_tmux(title=title)
+
+    def _sync_tmux_window_name(self, title: Optional[str] = None, *, async_update: bool = False) -> None:
+        """Best-effort contextual tmux window name update for interactive CLI sessions."""
+        with contextlib.suppress(Exception):
+            from hermes_cli.tmux_window_naming import update_tmux_window_name
+            update_tmux_window_name(title=title, async_update=async_update)
 
     def _consume_pending_resume_selection(self, text: str) -> bool:
         """Resolve a bare numeric reply following a bare ``/resume`` prompt.

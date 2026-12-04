@@ -63,6 +63,7 @@ from hermes_cli.cli_shutdown import (
     _notify_session_finalize,
     _notify_single_query_session_finalize,
     _oneshot_agent_and_session,
+    _restore_tmux_window_name,
     _should_emit_cleanup_session_finalize,
     _shutdown_agent_memory_provider,
     _shutdown_cached_aux_clients,
@@ -483,6 +484,7 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         # step raising must not skip the reset. No-op unless the TUI ran.
         # See #36823.
         _reset_terminal_input_modes_on_exit()
+        _restore_tmux_window_name()
 
         for step, swallow in _CLEANUP_STEPS:
             with suppress(swallow):
@@ -1484,6 +1486,14 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             _run_cleanup()
             self._print_exit_summary()
             return
+
+        with suppress(Exception):
+            from hermes_cli.tmux_window_naming import activate_tmux_window_naming
+            _init_title = getattr(self, "_pending_title", None)
+            if not _init_title and getattr(self, "_session_db", None) and getattr(self, "session_id", None):
+                with suppress(Exception):
+                    _init_title = self._session_db.get_session_title(self._title_session_id())
+            activate_tmux_window_naming(title=_init_title)
 
         try:
             with patch_stdout():

@@ -188,6 +188,9 @@ class CLILoopsMixin:
                 if self._session_db.set_session_title(title_id, new_title):
                     self._status_bar_title_checked_at = 0.0
                     _cprint(f"  {t('cli.title.set', title=new_title)}")
+                    sync_tmux = getattr(self, "_sync_tmux_window_name", None)
+                    if callable(sync_tmux):
+                        sync_tmux(title=new_title)
                 else:
                     _cprint(f"  {t('gateway.shared.session_not_found')}")
             except ValueError as e:
@@ -200,6 +203,9 @@ class CLILoopsMixin:
             else:
                 self._pending_title = new_title
                 _cprint(f"  {t('cli.title.queued', title=new_title)}")
+                sync_tmux = getattr(self, "_sync_tmux_window_name", None)
+                if callable(sync_tmux):
+                    sync_tmux(title=new_title)
 
     def _cmd_new(self, cmd_original: str):
         # Strip inline-skip tokens (now/--yes/-y) before deriving the title so

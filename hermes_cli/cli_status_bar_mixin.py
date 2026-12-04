@@ -470,6 +470,9 @@ class CLIStatusBarMixin:
         self._status_bar_title_session_id = session_id
         self._status_bar_title_cache = title
         self._status_bar_title_checked_at = now
+        sync_tmux = getattr(self, "_sync_tmux_window_name", None)
+        if callable(sync_tmux):
+            sync_tmux(title=title or None, async_update=True)
         return title
 
     @staticmethod

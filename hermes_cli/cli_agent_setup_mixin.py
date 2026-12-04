@@ -748,6 +748,12 @@ class CLIAgentSetupMixin:
             self.agent.control_update_callback = self._mark_automation_stale
             from hermes_cli.gateway_tools_notify import paint_viewer_turn
             self.agent.viewer_turn_callback = lambda event: paint_viewer_turn(self, event)
+            if not single_query_mode:
+                sync_tmux = getattr(self, "_sync_tmux_window_name", None)
+                if callable(sync_tmux):
+                    self.agent._on_session_title = lambda _title, _source: sync_tmux(
+                        title=_title, async_update=True
+                    )
             # Seed the agent's once-per-lifecycle auto_load cache with the bytes the preload
             # thread rendered, so the shared prompt path never re-reads config or skill files.
             _auto_result = getattr(self, "_auto_load_skills_result", None)

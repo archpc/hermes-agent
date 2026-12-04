@@ -146,6 +146,13 @@ def _shutdown_cached_aux_clients() -> None:
     shutdown_cached_clients()
 
 
+def _restore_tmux_window_name() -> None:
+    """Best-effort restore of the tmux window name/automatic-rename on CLI exit."""
+    with suppress(Exception):
+        from hermes_cli.tmux_window_naming import restore_tmux_window_name
+        restore_tmux_window_name()
+
+
 # Ordered teardown steps (attribute names, resolved at call time so tests can patch them)
 # and the exception class each swallows.
 # Async delegations and MCP servers live in the gateway, which owns their lifetime: a CLI exit
