@@ -64,3 +64,23 @@ async def off_loop_gate(runner: object, probe: Callable[[], bool]) -> bool:
     if not callable(offload):
         return True
     return bool(await offload(probe))
+
+
+def profile_state_db(profile_home: Path) -> Path:
+    """The ``state.db`` a profile home's store lives in (``persistence_assembly._state_db``)."""
+    return Path(profile_home) / "state.db"
+
+
+def profile_db_gate(kind: str, profile_home: Path, *, safety_interval: Optional[float] = None):
+    """The shared ``(mtime_ns, size, ino)`` gate over a profile's ``state.db`` + ``-wal``.
+
+    Callers run their real query only when the gate is due, and ``record(had_work=...)`` after it:
+    an unchanged database behind an empty pass costs two ``stat`` calls, not a connection checkout.
+    """
+    from gateway.idle_watch import DEFAULT_SAFETY_INTERVAL_S, db_change_gate
+
+    return db_change_gate(
+        f"{kind}:{Path(profile_home)}",
+        profile_state_db(profile_home),
+        safety_interval=DEFAULT_SAFETY_INTERVAL_S if safety_interval is None else safety_interval,
+    )

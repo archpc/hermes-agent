@@ -5,6 +5,17 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _reset_idle_watch_gates():
+    """The gateway's idle-poll gates (``gateway.idle_watch``) are process-wide: a board/tick pass one
+    test recorded must never decide another test's poll. Reset around every test."""
+    from gateway import idle_watch
+
+    idle_watch.reset_gates()
+    yield
+    idle_watch.reset_gates()
+
+
 @pytest.fixture
 def all_assignees_spawnable(monkeypatch):
     """Pretend every assignee maps to a real Hermes profile.

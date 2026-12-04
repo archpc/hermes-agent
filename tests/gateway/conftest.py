@@ -749,3 +749,14 @@ def hosted_owner(tmp_path, monkeypatch):
     thread.join()
     loop.close()
     close_stores_under(store.persistence.scope.profile_dir)
+
+
+@pytest.fixture(autouse=True)
+def _reset_idle_watch_gates():
+    """Gateway idle-poll gates are process-wide (``gateway.idle_watch``): a pass recorded by one
+    test must never decide another test's poll. Reset around every test."""
+    from gateway import idle_watch
+
+    idle_watch.reset_gates()
+    yield
+    idle_watch.reset_gates()

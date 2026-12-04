@@ -41,6 +41,22 @@ def _pin_first():
     from hermes_cli import kanban_db
     return kanban_db.pin_first_board_resolution()
 
+
+def _kanban_subs_gate(kb: Any, slug: str, db_path: Optional[str], *, scope: str = ""):
+    """``(mtime_ns, size, ino)`` gate over one board's ``kanban.db`` + ``-wal``.
+
+    *scope* names the probe's inputs (owner profile set + ``include_unowned``): the same file answers
+    differently for a lock-owning gateway and a lock-less one, so they must not share a gate.
+    None when the path cannot be resolved (then the caller always probes).
+    """
+    from gateway.idle_watch import db_change_gate
+
+    try:
+        path = Path(db_path).expanduser() if db_path else kb.kanban_db_path(slug)
+    except Exception:
+        return None
+    return db_change_gate(f"kanban-notify-subs:{path}:{scope}", path)
+
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
@@ -290,19 +306,37 @@ class _Collector:
                     logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
                     continue
                 seen_db_paths.add(resolved_db_path)
-                self.collect_board(slug)
+                self.collect_board(
+                    slug, db_path=None if resolved_db_path.startswith("slug:") else resolved_db_path)
         return self.deliveries
 
-    def _board_has_subs(self, slug: str) -> bool:
+    def _board_has_subs(self, slug: str, db_path: Optional[str] = None) -> bool:
         """Cheap read-only probe before the writable connect() (schema init, WAL
-        sidecars, checkpoints); a probe failure falls back to the writable open."""
+        sidecars, checkpoints); a probe failure falls back to the writable open.
+
+        Gated on the board database's ``(mtime_ns, size, ino)`` (``kanban.db`` +
+        ``-wal``, gateway/idle_watch): a board whose file has not moved since a
+        pass that found no subscriptions is not queried at all. Any stat failure,
+        a move, a pass that found subscriptions or the 300 s safety tick runs the
+        real probe.
+        """
+        gate = _kanban_subs_gate(
+            self.kb, slug, db_path,
+            scope=f"{int(bool(self.include_unowned))}:{','.join(sorted(map(str, self.notifier_profiles)))}")
+        if gate is not None and not gate.due():
+            logger.debug("kanban notifier: board %s unchanged since an empty pass; skipping probe", slug)
+            return False
         try:
             count = _kbn().count_notify_subs(
                 board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
                          "for board %s (%s); falling back to writable open", slug, exc)
+            if gate is not None:
+                gate.record(had_work=True)
             return True
+        if gate is not None:
+            gate.record(had_work=count != 0)
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
                          slug, sorted(self.notifier_profiles))
@@ -341,9 +375,9 @@ class _Collector:
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
 
-    def collect_board(self, slug: str) -> None:
+    def collect_board(self, slug: str, db_path: Optional[str] = None) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
-        if not self._board_has_subs(slug):
+        if not self._board_has_subs(slug, db_path):
             return
         try:
             conn = _kbc().connect(board=slug)

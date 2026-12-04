@@ -608,6 +608,11 @@ def register_live_transport(transport: Transport | None) -> None:
     if transport is not None:
         with _live_transports_lock:
             _live_transports.add(transport)
+        # A parked idle watcher (no peer a moment ago) must resume now that a client can receive.
+        for _name in ("_wake_change_watcher", "_wake_lease_watcher"):
+            _wake = globals().get(_name)
+            if callable(_wake):
+                _wake()
 
 
 def unregister_live_transport(transport: Transport | None) -> None:

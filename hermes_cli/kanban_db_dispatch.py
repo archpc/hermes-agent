@@ -162,9 +162,10 @@ _RECENT_WORKER_EXIT_TTL_SECONDS = 600
 _RECENT_WORKER_EXITS_MAX = 4096
 _recent_worker_exits: dict[int, tuple[int, float]] = {}
 
-# Windows has no ``waitpid(-1)``: a child's exit code is only recoverable
-# through a live handle, so ``_default_spawn`` parks each worker's ``Popen``
-# here (Windows only) and ``reap_worker_zombies`` polls it. Entry: ``pid -> Popen``.
+# A child's exit code is only recoverable through a live handle (Windows) or a targeted ``waitpid``
+# (POSIX), so ``_default_spawn`` parks each worker's ``Popen`` here on EVERY platform and
+# ``reap_worker_zombies`` reaps exactly these pids — never ``waitpid(-1)``, which would steal an
+# unrelated MCP/terminal child's exit status. Entry: ``pid -> Popen``.
 _live_worker_procs: dict[int, subprocess.Popen] = {}
 
 
@@ -246,10 +247,14 @@ def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional
 
 
 def reap_worker_zombies() -> list[int]:
-    """Reap exited workers without blocking; returns reaped PIDs. POSIX reaps
-    every child via ``waitpid(-1)``; Windows polls the ``Popen`` handles
-    parked by ``_default_spawn`` (the only way to learn a child's exit code
-    there), so the rate-limit sentinel exit is classified on both hosts."""
+    """Reap exited workers without blocking; returns reaped PIDs.
+
+    Reaps ONLY the workers this process spawned (``_default_spawn`` parks their ``Popen`` in
+    ``_live_worker_procs`` on every platform). ``os.waitpid(-1, WNOHANG)`` used to reap ANY child of
+    the gateway — an MCP stdio server or a terminal subprocess — and then attribute that exit to the
+    kanban ledger, hiding the real owner's exit status. Windows polls the parked ``Popen`` handles
+    (the only way to learn a child's exit code there); POSIX ``waitpid``s each tracked pid.
+    """
     reaped: list[int] = []
     if _kb._IS_WINDOWS:
         for pid, proc in list(_live_worker_procs.items()):
@@ -260,18 +265,30 @@ def reap_worker_zombies() -> list[int]:
             _live_worker_procs.pop(pid, None)
             reaped.append(pid)
         return reaped
-    try:
-        while True:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            if pid == 0:
-                break
+    for pid in list(_live_worker_procs):
+        try:
+            reaped_pid, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            # Not a child of this process any more (already reaped, or re-parented): forget the
+            # entry. Never fall back to waitpid(-1).
+            _live_worker_procs.pop(pid, None)
+            continue
+        except OSError:
+            continue
+        if reaped_pid == 0:
+            continue
+        try:
             _record_worker_exit(pid, status)
-            reaped.append(pid)
-    except Exception:
-        pass
+        except Exception:
+            pass
+        proc = _live_worker_procs.pop(pid, None)
+        if proc is not None:
+            # Mark the Popen reaped so its finalizer neither warns nor waits a second time.
+            try:
+                proc.returncode = os.waitstatus_to_exitcode(status)
+            except Exception:
+                proc.returncode = 0
+        reaped.append(pid)
     return reaped
 
 
@@ -2652,8 +2669,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         )
     # Intentionally NOT closing log_f: the child keeps writing after return;
     # the OS-level FD stays open in the child until it exits.
-    if _kb._IS_WINDOWS:
-        _live_worker_procs[proc.pid] = proc
+    # Parked on every platform: the reaper may only waitpid pids in this ledger.
+    _live_worker_procs[proc.pid] = proc
     return proc.pid
 
 

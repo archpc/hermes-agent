@@ -50,12 +50,15 @@ class GatewayKanbanWatchersMixin:
         _release_singleton_lock(handle)
 
     async def _sleep_between_ticks(self, interval: float) -> None:
-        """Sleep *interval* (floored to 1s) in 1s slices so stop() never waits a full interval."""
-        interval = max(interval, 1.0)
-        slept = 0.0
-        while slept < interval and self._running:
-            await asyncio.sleep(min(1.0, interval - slept))
-            slept += 1.0
+        """Wait *interval* (floored to 1s) on ONE deadline; stop() wakes it immediately.
+
+        The old body sliced the wait into 1 s timers (a 60 s dispatcher tick armed 60 of them, a
+        5 s notifier tick 5). One ``asyncio`` timer now serves the whole interval and the runner's
+        stop event resolves it at once, so shutdown latency is unchanged.
+        """
+        from gateway.idle_watch import wait_for_stop_or_interval
+
+        await wait_for_stop_or_interval(self, max(interval, 1.0))
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.

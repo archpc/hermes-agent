@@ -748,25 +748,62 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         )
         self._update_runtime_status(self._serving_state())
 
-    async def _drain_control_watcher(self, interval: float = 1.0) -> None:
-        """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
-        from gateway.drain_control import drain_requested
-        while self._running:
+    async def _drain_control_watcher(self, interval: float = 5.0) -> None:
+        """Watch ``.drain_request.json``: present -> enter drain, absent -> exit; a stale epoch = absent.
+
+        A ``kqueue`` vnode watch on the marker's directory (Darwin/FreeBSD) wakes this loop the moment
+        the marker is created, replaced or removed, so nothing is armed while the gateway idles; hosts
+        without ``kqueue`` re-stat every *interval* seconds. With the marker absent NOTHING is read and
+        no ``asyncio.to_thread`` hop is dispatched — the old 1 Hz loop paid both 86,400 times a day.
+        """
+        from gateway.drain_control import drain_request_path, drain_requested
+        from gateway.idle_watch import (
+            DirMarkerWatch,
+            path_present,
+            wait_for_stop_or_interval,
+        )
+
+        path = drain_request_path()
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+
+        def _wake() -> None:
             try:
-                # Off-thread: a synchronous marker read at 1s cadence can stall 30s+ under host I/O
-                # pressure and take every platform heartbeat down.
-                if await asyncio.to_thread(drain_requested):
-                    self._enter_external_drain()
-                    # API and cron work live outside messaging's _running_agents map; refresh the
-                    # aggregate while an external caller polls this reversible drain state.
-                    self._persist_active_agents()
-                else:
-                    self._exit_external_drain()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Drain-control watcher tick error: %s", exc, exc_info=True)
-            await asyncio.sleep(interval)
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:  # loop closed: the watcher is going away
+                pass
+
+        watch = DirMarkerWatch(path.parent, _wake)
+        watched = watch.start()
+        # With the vnode watch armed the loop wait is only a backstop (the watch re-checks on its own
+        # safety tick); without it *interval* IS the poll cadence.
+        wait_interval = max(float(interval), 30.0) if watched else float(interval)
+        try:
+            while self._running:
+                # Clear BEFORE the check: a marker event that lands while the check runs stays set and
+                # the wait below returns at once instead of sleeping through it.
+                wake.clear()
+                try:
+                    if not path_present(path):
+                        requested = False  # definitely absent: no read, no thread-pool hop
+                    else:
+                        # Off-thread: a synchronous marker read can stall 30s+ under host I/O
+                        # pressure and take every platform heartbeat down.
+                        requested = await asyncio.to_thread(drain_requested)
+                    if requested:
+                        self._enter_external_drain()
+                        # API and cron work live outside messaging's _running_agents map; refresh the
+                        # aggregate while an external caller polls this reversible drain state.
+                        self._persist_active_agents()
+                    else:
+                        self._exit_external_drain()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Drain-control watcher tick error: %s", exc, exc_info=True)
+                await wait_for_stop_or_interval(self, wait_interval, wake)
+        finally:
+            watch.stop()
 
     def _update_platform_runtime_status(
         self, platform: str, *, platform_state: Optional[str] = None,
@@ -1726,6 +1763,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
         ctx.started_at = time.monotonic()
         self._running = False
+        # Wake every watcher parked on its interval at once: one deadline each, not a 1 Hz slice.
+        from gateway.idle_watch import signal_stop
+        signal_stop(self)
         self._clear_plugin_message_injector()
         self._draining = True
         from gateway.run_runtime import drain_gateway_runtime

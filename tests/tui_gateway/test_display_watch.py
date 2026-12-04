@@ -54,6 +54,10 @@ def _watching(server, home: Path, monkeypatch) -> list:
     _serialize_polls(server, monkeypatch)
     monkeypatch.setattr(server, "_broadcast_global_event", lambda ev, payload=None: events.append((ev, payload)))
     monkeypatch.setattr(server, "_hermes_home", str(home))
+    # These tests watch the CROSS-PROCESS poll: keep the peer condition true (a client is attached —
+    # the production condition under which this watcher is started) and un-park any prior thread.
+    monkeypatch.setattr(server, "_lease_peers_attached", lambda: True)
+    server._lease_watcher_wake.set()
     server._ensure_lease_watcher()
     assert _wait_for(lambda: hermes_home_key(home) in server._lease_epochs), "watcher never seeded the home"
     return events

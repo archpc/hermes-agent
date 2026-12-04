@@ -679,7 +679,7 @@ class GatewayGoalsMixin:
             from tui_gateway.launch_profile_policy import async_launch_profile_scope_if_multiplexed
             return async_launch_profile_scope_if_multiplexed()
 
-        async def _scan_one_store(profile_name: Optional[str]) -> None:
+        async def _scan_one_store(profile_name: Optional[str]) -> bool:
             from hermes_cli.loops import list_active_loops
 
             # Warm once per scan: the scan reads every persisted loop and a cold cache would
@@ -690,19 +690,33 @@ class GatewayGoalsMixin:
             now = time.time()
             for sid, state in active_loops:
                 await self._loop_wakeup_fire_one(sid, state, now, warned_no_route, profile_name)
+            return bool(active_loops)
+
+        from gateway.idle_watch import wait_for_stop_or_interval
+        from gateway.run_idle_gates import profile_db_gate
+        from hermes_constants import get_hermes_home
+        from pathlib import Path
 
         while self._running:
             try:
                 # Multiplex resolution walks the filesystem off-loop; a stalled walk on the loop
                 # trips the loop-liveness watchdog (exit 75).
                 for profile_name, profile_home in await _resolve_handoff_watch_scopes(self):
+                    # Stat gate (gateway/idle_watch): a scan that found no active loop leaves the
+                    # profile store's (state.db, -wal) fingerprint, so an unchanged database costs
+                    # two stats instead of the ``loop:*`` state_meta scan every 15 s.
+                    gate = profile_db_gate(
+                        "loop-wakeup", Path(profile_home) if profile_home is not None else Path(get_hermes_home()))
+                    if not gate.due():
+                        continue
                     # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
                     # no active loop. The root scan (None) is unscoped and stays cheap.
                     if profile_home is not None and not await self._run_in_executor_with_context(
                             profile_has_active_loop, profile_home):
+                        gate.record(had_work=False)
                         continue
                     async with _scope(profile_home):
-                        await _scan_one_store(profile_name)
+                        gate.record(had_work=await _scan_one_store(profile_name))
             except Exception as exc:
                 logger.debug("loop wakeup watcher error: %s", exc)
-            await asyncio.sleep(interval)
+            await wait_for_stop_or_interval(self, interval)

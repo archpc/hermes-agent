@@ -65,6 +65,20 @@ class _UnresolvedProfileHome:
 UNRESOLVED_PROFILE_HOME = _UnresolvedProfileHome()
 
 
+def _handoff_root_home() -> Path:
+    """The launch profile's home: the store the unscoped (``None``) handoff poll reads."""
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home())
+
+
+def _handoff_db_gate(profile_home: Path):
+    """``state.db`` + ``-wal`` fingerprint gate for one profile's handoff poll (gateway/idle_watch)."""
+    from gateway.run_idle_gates import profile_db_gate
+
+    return profile_db_gate("handoff", Path(profile_home))
+
+
 class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     """Adapter lifecycle: connect/teardown, fatal recovery, reconnect watcher, multiplex profiles."""
 
@@ -548,6 +562,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         → running), re-bind the home channel to the CLI session_id, dispatch a synthetic event, mark
         ``completed``/``failed``."""
         from gateway.run import _async_profile_runtime_scope, _reclaim_stale, _resolve_handoff_watch_scopes
+        from gateway.idle_watch import wait_for_stop_or_interval
         from gateway.run_idle_gates import off_loop_gate, profile_has_pending_handoff
         await asyncio.sleep(5)  # let platforms connect before dispatching through them
         # Does _process_handoff accept the profile argument? Test stand-ins bind a one-arg callable.
@@ -574,13 +589,16 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             finally:
                 inflight.pop(session_id, None)
 
-        async def _tick(profile_name: Optional[str] = None) -> None:
+        async def _tick(profile_name: Optional[str] = None) -> bool:
             """One poll of the CURRENTLY-SCOPED store; ``profile_name`` (None = root) routes delivery
             to that profile's OWN adapter. A closure, not a method: tests bind ``_handoff_watcher`` onto
-            a ``SimpleNamespace`` with only ``persistence``/``_running``/``_process_handoff``."""
+            a ``SimpleNamespace`` with only ``persistence``/``_running``/``_process_handoff``.
+
+            Returns whether the store reported ANY pending row, which the caller feeds to the
+            stat gate (a pass that saw nothing lets an unchanged state.db skip the next query)."""
             store = getattr(self, "persistence", None)
             if store is None:
-                return
+                return False
             pending = await store.aio.coordination.list_pending_handoffs()
             for handoff in pending:
                 session_id = handoff.session_id
@@ -605,6 +623,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 inflight[session_id] = asyncio.ensure_future(
                     _dispatch(row, session_id, store, profile_name)
                 )
+            return bool(pending)
 
         # A row still 'running' at startup died mid-dispatch and blocks request_handoff until reclaimed.
         def _scope(profile_home):  # local: tests bind this watcher onto bare SimpleNamespace runners
@@ -620,18 +639,26 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             while self._running:
                 try:
                     for profile_name, profile_home in await _resolve_handoff_watch_scopes(self):
+                        # Stat gate (gateway/idle_watch): an unchanged state.db behind an empty pass
+                        # costs two stats, not a query — the 2 s poll stops reading SQLite entirely.
+                        home = profile_home if profile_home is not None else _handoff_root_home()
+                        gate = _handoff_db_gate(home)
+                        if not gate.due():
+                            continue
                         # Idle gate (run_idle_gates): skip the scope entry when the profile's store
                         # holds no pending handoff. The root poll (None) is unscoped and stays cheap.
                         if profile_home is not None and not await off_loop_gate(
                                 self, lambda home=profile_home: profile_has_pending_handoff(home)):
+                            gate.record(had_work=False)
                             continue
                         async with _scope(profile_home):
-                            await _tick(profile_name)
+                            had_work = await _tick(profile_name)
+                        gate.record(had_work=had_work)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.debug("Handoff watcher tick error: %s", exc, exc_info=True)
-                await asyncio.sleep(interval)
+                await wait_for_stop_or_interval(self, interval)
         finally:
             # Bounded drain: cancelling would strand in-flight rows in 'running'.
             pending_tasks = [t for t in inflight.values() if not t.done()]

@@ -18,6 +18,13 @@ from pathlib import Path
 from .method_ctx import bind_module
 
 _LEASE_POLL_S = 0.5
+# Idle quiescence (ADR-001): with no client attached and no screen state to police, the watcher blocks
+# on ``_lease_watcher_wake`` with NO timeout (0 wakeups/s) and resumes at once when a peer registers
+# or a local transition lands. A running/leftover screen keeps a coarse 30 s safety tick — the same
+# cadence ``_IDLE_CHECK_S`` already uses — so idle-stop granularity is unchanged.
+_LEASE_PARK_SAFETY_S = 30.0
+_lease_watcher_wake = threading.Event()
+_lease_watcher_stop = threading.Event()
 _lease_watcher_started = threading.Event()
 # profile key → last epoch broadcast or seen (in-process transitions record theirs too, so a change
 # made by THIS process is not re-broadcast when its file write is noticed a tick later).
@@ -147,6 +154,39 @@ def _poll_lease_files() -> None:
         _broadcast_global_event("display.lease", _lease_event_payload(key, lease))
 
 
+def _lease_peers_attached() -> bool:
+    """True when a client is attached (the shared peer predicate published from ``change_watcher``).
+
+    Unknown context keeps the historical fast poll: a watcher that cannot tell must stay responsive.
+    """
+    probe = globals().get("_peer_attached")
+    if not callable(probe):
+        return True
+    try:
+        return bool(probe())
+    except Exception:  # health: allow BLE001
+        return True
+
+
+def _screen_state_present() -> bool:
+    """True when any watched home still holds screen runtime state a poll could transition."""
+    for home in _watched_lease_homes():
+        desktop = home / "bot-desktop"
+        if any((desktop / name).exists() for name in ("lease.json", "env", "launcher.pid")):
+            return True
+    return False
+
+
+def _lease_park_timeout() -> float | None:
+    """How long a peer-less watcher may block: None (no timer) unless screen state needs policing."""
+    return _LEASE_PARK_SAFETY_S if _screen_state_present() else None
+
+
+def _wake_lease_watcher() -> None:
+    """Ask the lease watcher for a pass now (a peer attached, or a local transition landed)."""
+    _lease_watcher_wake.set()
+
+
 def _ensure_lease_watcher() -> None:
     """Once per process, from the first display.* call: start the lease-file poll thread and mark
     in-process transitions as seen so they broadcast exactly once (via the in-process listener)."""
@@ -163,14 +203,20 @@ def _ensure_lease_watcher() -> None:
     _bd_lease.on_change(_seen_locally)
 
     def _loop() -> None:
-        while True:
+        while not _lease_watcher_stop.is_set():
+            if _lease_peers_attached():
+                time.sleep(_LEASE_POLL_S)  # a client is listening: keep the live cadence
+            else:
+                # No client and nothing to police: block until a peer registers or a local change
+                # lands (0 wakeups/s). Screen state keeps the coarse idle-stop safety tick.
+                _lease_watcher_wake.wait(_lease_park_timeout())
+            _lease_watcher_wake.clear()
             try:
                 _poll_lease_files()
                 _poll_idle_screens()
                 _poll_runtime_files()
             except Exception:
                 logger.debug("lease watcher poll failed", exc_info=True)
-            time.sleep(_LEASE_POLL_S)
     threading.Thread(target=_loop, name="hermes-lease-watcher", daemon=True).start()
 
 

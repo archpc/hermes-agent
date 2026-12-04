@@ -4,7 +4,10 @@ rebound onto server.py's globals at install time (method_ctx.bind_module)."""
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+import threading
+import time
 from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -119,6 +122,9 @@ def _note_skin_broadcast() -> None:
             _skin_sig_by_home[home] = _skin_sig()
         else:
             _last_skin_sig = _skin_sig()
+    # Local state moved: a parked watcher (no peer attached) must run a pass to keep its baselines
+    # current before the next client attaches.
+    _wake_change_watcher()
 
 
 def _skin_peers_by_home() -> dict[str, list]:
@@ -538,6 +544,34 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
 
 _skin_watcher_started = False
 
+# Idle quiescence (ADR-001): with NO client attached a broadcast goes nowhere, so the watcher blocks
+# on this event (0 wakeups/s) instead of polling every 500 ms; a peer attaching (or a local change)
+# sets it and the very next pass runs at once. While >=1 peer IS attached the loop keeps its 0.5 s
+# cadence, so live UI updates are unchanged.
+_CHANGE_POLL_S = 0.5
+_change_wake = threading.Event()
+_change_watcher_stop = threading.Event()
+
+
+def _peer_attached() -> bool:
+    """True when a client could receive a broadcast: a live WS transport, or the stdio TUI channel.
+
+    ``_stdio_is_rpc_channel`` counts: a stdio TUI has no ``_live_transports`` entry yet still reads
+    these frames from stdout.
+    """
+    try:
+        with _live_transports_lock:
+            if _live_transports:
+                return True
+    except Exception:  # health: allow BLE001 -- unknown transport state fails toward polling
+        return True
+    return bool(_stdio_is_rpc_channel)
+
+
+def _wake_change_watcher() -> None:
+    """Ask the watcher for a pass now (a peer attached, or local state moved). Cheap and idempotent."""
+    _change_wake.set()
+
 
 def _ensure_skin_watcher() -> None:
     """Start the process's one change watcher (named for its original skin-only duty): cheap
@@ -549,8 +583,13 @@ def _ensure_skin_watcher() -> None:
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:
-        while True:
-            time.sleep(0.5)
+        while not _change_watcher_stop.is_set():
+            if _peer_attached():
+                time.sleep(_CHANGE_POLL_S)  # a client is listening: keep the live cadence
+            else:
+                # Nothing to deliver to: block until a peer registers or local state moves.
+                _change_wake.wait()
+            _change_wake.clear()
             _broadcast_skin_if_changed()
             _broadcast_watched_changes()
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.

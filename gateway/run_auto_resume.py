@@ -155,10 +155,21 @@ class GatewayAutoResumeMixin:
     """``_delegation_auto_resume_watcher``: resumes stopped subagents when ``delegation.auto_resume`` is on."""
 
     async def _delegation_auto_resume_watcher(self, interval: float = TICK_SECONDS) -> None:
+        from gateway.idle_watch import db_change_gate, wait_for_stop_or_interval
+
         await asyncio.sleep(5)  # platforms connect and boot recovery runs first
         while self._running:
             try:
-                await asyncio.to_thread(tick_profiles, self)
+                # Stat gate (gateway/idle_watch): a pass that resumed nothing leaves the served
+                # stores' (state.db, -wal) fingerprints; until one moves (or the 300 s safety tick)
+                # the per-profile SQLite reads — owed subagents, hand-backs — are skipped entirely.
+                homes = [home for _, home in _profile_homes(self)]
+                gate = db_change_gate(
+                    "delegation-auto-resume:" + ",".join(sorted(str(home) for home in homes)),
+                    *(home / "state.db" for home in homes),
+                )
+                if gate.due():
+                    gate.record(had_work=bool(await asyncio.to_thread(tick_profiles, self)))
             except Exception as exc:  # health: allow BLE001 -- the watcher keeps its cadence
                 logger.debug("delegation auto-resume watcher error: %s", exc)
-            await asyncio.sleep(interval)
+            await wait_for_stop_or_interval(self, interval)

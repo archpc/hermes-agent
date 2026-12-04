@@ -35,11 +35,15 @@ _CACHE_EXPIRY_CONCURRENCY = 3
 
 
 async def _interruptible_sleep(runner, seconds: int) -> None:
-    """Sleep in 1s increments so the watcher stops quickly when ``runner._running`` flips."""
-    for _ in range(seconds):
-        if not runner._running:
-            break
-        await asyncio.sleep(1)
+    """Sleep up to *seconds* on ONE deadline, waking at once when the runner's stop event is set.
+
+    The old body sliced the interval into ``seconds`` one-second timers to notice ``runner._running``
+    promptly; a single :func:`~gateway.idle_watch.wait_for_stop_or_interval` gives the same shutdown
+    latency with one timer per interval (a 300 s wait arms 1 timer, not 300).
+    """
+    from gateway.idle_watch import wait_for_stop_or_interval
+
+    await wait_for_stop_or_interval(runner, seconds)
 
 
 def drain_pending_cache_releases(runner) -> None:
@@ -457,9 +461,11 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                 interval = refresh_interval_seconds()
             except Exception:
                 interval = 1200.0
+            # One deadline for the whole TTL window (the old 30 s slicer armed 40 timers per 20 min);
+            # stop() still resumes it immediately.
+            from gateway.idle_watch import wait_for_stop_or_interval
             deadline = time.monotonic() + interval
-            while self._running and time.monotonic() < deadline:
-                await asyncio.sleep(min(30.0, max(0.0, deadline - time.monotonic())))
+            await wait_for_stop_or_interval(self, max(0.0, deadline - time.monotonic()))
 
     async def _session_stall_watcher(self, interval: float = 30.0):
         """Pending-inbound + stale-activity stall watchdog. Progress comes only from

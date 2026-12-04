@@ -52,6 +52,10 @@ class GatewayRuntimeInitMixin:
         self._running = self._exit_cleanly = self._exit_with_failure = self._draining = False
         self._gateway_loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_event = asyncio.Event()
+        # One deadline per watcher wait (gateway/idle_watch): stop() sets these and every parked
+        # watcher resumes at once, instead of each slicing its interval into 1s timers.
+        from gateway.idle_watch import reset_stop_events
+        reset_stop_events(self)
         self._exit_reason: Optional[str] = None
         self._exit_code: Optional[int] = None
         self._profile_failed_platforms: Dict[str, Dict[Platform, asyncio.Task]] = {}
