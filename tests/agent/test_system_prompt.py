@@ -1040,3 +1040,59 @@ class TestSessionReadsThroughTheStorageInterface:
             assert agent._session_db.method_calls == []
         finally:
             handle.close()
+
+
+class TestProcessWaitDirectiveReach:
+    """PROCESS_WAIT_GUIDANCE reaches primary and delegated surfaces when terminal is loaded."""
+
+    @pytest.mark.parametrize(
+        "platform, skip_context_files, load_soul_identity, delegation_role",
+        [
+            ("cli", False, False, None),
+            ("tui", False, False, None),
+            ("desktop", False, False, None),
+            ("telegram", False, False, None),
+            ("cron", True, True, None),
+            ("api_server", False, False, None),
+            ("acp", False, False, None),
+            ("kanban", False, False, None),
+            ("subagent", True, False, "leaf"),
+            ("subagent", True, False, "orchestrator"),
+            ("subagent", True, True, "leaf"),
+            ("cli", True, False, None),  # --ignore-rules
+        ],
+    )
+    def test_included_across_primary_and_delegated_surfaces_with_terminal(
+        self, platform, skip_context_files, load_soul_identity, delegation_role
+    ):
+        from agent.prompt_builder import PROCESS_WAIT_GUIDANCE
+
+        tools = ["terminal", "read_file"]
+        if delegation_role == "orchestrator":
+            tools.append("delegate_task")
+        agent = _make_agent(
+            platform=platform,
+            skip_context_files=skip_context_files,
+            load_soul_identity=load_soul_identity,
+            valid_tool_names=tools,
+            _delegation_role=delegation_role,
+        )
+        with (
+            patch("agent.prompt_builder.load_soul_md", return_value=""),
+            patch("agent.prompt_builder.build_environment_hints", return_value=""),
+            patch("agent.prompt_builder.build_context_files_prompt", return_value=""),
+        ):
+            prompt = build_system_prompt(agent)
+        assert PROCESS_WAIT_GUIDANCE in prompt
+
+    def test_omitted_when_terminal_tool_absent(self):
+        from agent.prompt_builder import PROCESS_WAIT_GUIDANCE
+
+        agent = _make_agent(platform="cli", valid_tool_names=["read_file", "search_files"])
+        with (
+            patch("agent.prompt_builder.load_soul_md", return_value=""),
+            patch("agent.prompt_builder.build_environment_hints", return_value=""),
+            patch("agent.prompt_builder.build_context_files_prompt", return_value=""),
+        ):
+            prompt = build_system_prompt(agent)
+        assert PROCESS_WAIT_GUIDANCE not in prompt

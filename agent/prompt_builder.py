@@ -258,6 +258,15 @@ SESSION_SEARCH_GUIDANCE = (
 # (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
 SKILLS_GUIDANCE = "When a genuinely reusable non-trivial workflow emerges, you may record it with skill_manage."
 
+PROCESS_WAIT_GUIDANCE = (
+    "Do not use shell sleep commands to await process completion or changes in observable local state. "
+    "Prefer native event-driven waits, completion queues and local process queries. "
+    "Do not substitute busy polling for sleep. "
+    "Brief, bounded sleeps are permissible only for genuine timing requirements, minor stabilization delays "
+    "or unavoidable compatibility constraints. "
+    "Never use arbitrary sleeps to compensate for missing lifecycle integration."
+)
+
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
     "You have been assigned ONE task from the shared board at `~/.hermes/kanban.db`. Your task id is in "
