@@ -147,7 +147,7 @@ def _append_session_messages(lines: list[str], session: dict[str, Any], *, headi
 
 
 def _tool_calls_block(message: dict[str, Any]) -> str:
-    """One JSON line per entry for the message's ``tool_calls``; "" when it has none."""
+    """One JSON object per line for the message's ``tool_calls``; "" when it has none."""
     calls = message.get("tool_calls")
     if isinstance(calls, str):
         return calls.strip()
@@ -155,6 +155,7 @@ def _tool_calls_block(message: dict[str, Any]) -> str:
         return ""
     return "\n".join(json.dumps(call, ensure_ascii=False) if isinstance(call, (dict, list)) else str(call)
                      for call in calls)
+
 
 
 def _messages(session: dict[str, Any]) -> list[dict[str, Any]]:
@@ -199,6 +200,8 @@ def _session_metadata_lines(session: dict[str, Any]) -> list[str]:
         lines.append(f"- Started: {started}")
     if (message_count := session.get("message_count")) is not None:
         lines.append(f"- Messages: {message_count}")
+    if (lineage := session.get("lineage_session_ids")) and len(lineage) > 1:
+        lines.append(f"- Compression lineage: {' → '.join(f'`{sid}`' for sid in lineage)}")
     return lines
 
 
@@ -247,14 +250,30 @@ def drop_undone_rows(export: dict[str, Any]) -> dict[str, Any]:
 def load_save_snapshot(db: Any, session_id: str, fmt: str) -> Optional[dict[str, Any]]:
     """The stored session a ``/save <fmt>`` writes, or None when it has no row. A JSON snapshot loads every
     stored row in memory, so it is refused past ``sessions.max_export_messages`` (raises
-    ``SessionExportTooLargeError``), like ``hermes sessions export``."""
-    transcript = fmt in SAVE_TRANSCRIPT_FORMATS
-    if not transcript:
+    ``SessionExportTooLargeError``), like ``hermes sessions export``.
+
+    A transcript (md/html) is the history the user SAW, so it spans a compression rotation: the parent's
+    turns stay and the protected tail the child re-stored is shown once, through the store's own display
+    projection. JSON stays the import payload, which carries every row of this one session."""
+    if fmt not in SAVE_TRANSCRIPT_FORMATS:
         db.assert_export_safe(session_id)
-    export = db.export_session(session_id, **export_projection(transcript))
-    if export and not transcript:
-        drop_undone_rows(export)
-    return export
+        export = db.export_session(session_id, **export_projection(False))
+        return drop_undone_rows(export) if export else export
+    return load_transcript_session(db, session_id)
+
+
+def load_transcript_session(db: Any, session_id: str) -> Optional[dict[str, Any]]:
+    """The session dict a transcript format renders: display rows across the compression lineage.
+
+    ``get_messages(include_compacted=True, include_ancestors=True)`` is the one cross-segment projection
+    that dedupes the tail every rotation copies forward and orders segments root -> tip."""
+    session = db.get_session(session_id)
+    if not session:
+        return None
+    lineage = db.get_compression_lineage(session_id) or [session_id]
+    messages = db.get_messages(session_id, include_compacted=True, include_ancestors=True)
+    return {**session, "messages": messages, "message_count": len(messages), "lineage_session_ids": lineage}
+
 
 
 SAVE_USAGE = """/save — export the current session to a file
